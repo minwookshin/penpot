@@ -13,8 +13,6 @@
    [app.main.data.workspace.path.shortcuts :as psc]
    [app.main.data.workspace.shortcuts :as wsc]
    [app.main.store :as st]
-   [app.main.ui.components.dropdown-menu :refer [dropdown-menu*
-                                                 dropdown-menu-item*]]
    [app.main.ui.components.search-bar :refer [search-bar*]]
    [app.main.ui.context :as ctx]
    [app.main.ui.ds.buttons.button :refer [button*]]
@@ -22,6 +20,7 @@
    [app.main.ui.ds.foundations.typography :as t]
    [app.main.ui.ds.foundations.typography.heading :refer [heading*]]
    [app.main.ui.ds.foundations.typography.text :refer [text*]]
+   [app.main.ui.ds.layout.menu :refer [menu* menu-item*]]
    [app.main.ui.ds.layout.tab-switcher :refer [tab-switcher*]]
    [app.main.ui.ds.product.empty-state :refer [empty-state*]]
    [app.main.ui.settings.import-shortcuts-diff-modal]
@@ -41,7 +40,7 @@
    [:> search-bar* {:on-change on-search-term-change
                     :on-clear on-search-clear-click
                     :value filter-term
-                    :placeholder (tr "shortcuts.title")
+                    :placeholder (tr "shortcuts.search")
                     :icon-id i/search
                     :auto-focus true}]
    (when (and show-restore-all has-custom-shortcuts)
@@ -50,7 +49,7 @@
        :on-click on-restore-all
        :class (stl/css :restore-all-button)
        :icon i/reload}
-      (tr "dashboard.restore-all-deleted-button")])])
+      (tr "shortcuts.reset-all")])])
 
 (defn- filter-shortcuts-tree
   [tree shortcut-filter search-term]
@@ -119,6 +118,53 @@
      [:workspace {:optional true} (context-schema :workspace)]
      [:dashboard {:optional true} (context-schema :dashboard)]
      [:viewer {:optional true} (context-schema :viewer)]]))
+
+(defn- entry-path
+  [& segments]
+  (str/join "/" (map d/name segments)))
+
+(defn- sanitize-context
+  "Keeps the entries of one imported context that map to a known shortcut key
+   with a valid command; every other entry goes to :skipped."
+  [result ctx entries known-keys]
+  (let [viable (reduce-kv
+                (fn [viable k command]
+                  (if (and (contains? known-keys k)
+                           (ss/valid-command? command)
+                           (not (ss/reserved-command? command)))
+                    (assoc viable k command)
+                    viable))
+                {}
+                entries)
+        skipped (->> (keys entries)
+                     (remove #(contains? viable %))
+                     (map #(entry-path ctx %)))]
+    (cond-> (update result :skipped into skipped)
+      ;; A context left empty by skipped entries is dropped: an empty context
+      ;; clears the user's shortcuts on import, an explicit {} still does.
+      (or (seq viable) (empty? entries))
+      (assoc-in [:shortcuts ctx] viable))))
+
+(defn sanitize-imported-shortcuts
+  "Splits an imported custom-shortcuts payload into the entries Penpot can
+   apply and the ones it must skip: unknown contexts, unknown or
+   non-customizable shortcut keys, commands that are not a key combination
+   (see `app.main.ui.shortcuts/valid-command?`) and reserved combinations
+   (see `app.main.ui.shortcuts/reserved-command?`).
+
+   Returns {:shortcuts <viable payload> :skipped [\"context/key\" ...]}, or
+   nil when the payload is not a map."
+  [data]
+  (when (map? data)
+    (-> (reduce-kv
+         (fn [result ctx entries]
+           (let [known-keys (get known-shortcut-keys ctx)]
+             (if (and (some? known-keys) (map? entries))
+               (sanitize-context result ctx entries known-keys)
+               (update result :skipped conj (entry-path ctx)))))
+         {:shortcuts {} :skipped []}
+         data)
+        (update :skipped (comp vec sort)))))
 
 (defn- flatten-humanize
   "Turns Malli's humanized explain output into a flat list of {:path :message} maps."
@@ -275,17 +321,16 @@
         show-menu* (mf/use-state false)
         show-menu? (deref show-menu*)
 
-        open-menu
+        toggle-menu
         (mf/use-fn
          (fn [event]
            (dom/stop-propagation event)
-           (reset! show-menu* true)))
+           (swap! show-menu* not)))
 
-        close-menu
+        on-menu-open-change
         (mf/use-fn
-         (fn [event]
-           (dom/stop-propagation event)
-           (reset! show-menu* false)))
+         (fn [open]
+           (reset! show-menu* open)))
 
         input-ref (mf/use-ref nil)
 
@@ -449,17 +494,21 @@
                   (rx/subs!
                    (fn [content]
                      (try
-                       (let [shortcuts (js->clj (.parse js/JSON content)
-                                                :keywordize-keys true)
-                             validation (validate-imported-shortcuts shortcuts)]
-                         (if (:valid? validation)
+                       (let [data                        (js->clj (.parse js/JSON content)
+                                                                  :keywordize-keys true)
+                             {:keys [shortcuts skipped]} (sanitize-imported-shortcuts data)]
+                         ;; Rejects the file only when nothing in it can be applied.
+                         (if (and (some? shortcuts)
+                                  (or (seq shortcuts) (empty? skipped))
+                                  (:valid? (validate-imported-shortcuts shortcuts)))
                            (st/emit! (modal/show {:type :import-shortcuts-diff-modal
                                                   :imported-shortcuts shortcuts
+                                                  :skipped-entries skipped
                                                   :custom-shortcuts custom-shortcuts
                                                   :all-shortcuts-raw all-shortcuts-raw}))
-                           (st/emit! (ntf/error (tr "errors.invalid-data")))))
+                           (st/emit! (ntf/error (tr "import-shortcuts.invalid-file")))))
                        (catch :default _
-                         (st/emit! (ntf/error (tr "errors.invalid-data"))))))))
+                         (st/emit! (ntf/error (tr "import-shortcuts.invalid-file"))))))))
 
              (-> (mf/ref-val input-ref)
                  (dom/set-value! "")))))]
@@ -530,21 +579,24 @@
 
         [:div {:class (stl/css :export-wrapper)}
 
-         [:> button* {:variant "secondary"
-                      :on-click open-menu
-                      :icon i/import-export}
-          (tr "shortcuts.import-export")]
-         [:> dropdown-menu* {:show show-menu?
-                             :on-close close-menu
-                             :id "tokens-menu"
-                             :class (stl/css :import-export-menu)}
-          [:> dropdown-menu-item* {:class (stl/css :import-export-menu-item)
-                                   :on-click on-import-file}
-           [:div {:class (stl/css :import-menu-item)}
-            [:div (tr "labels.import")]]]
+         [:> menu* {:is-open show-menu?
+                    :on-open-change on-menu-open-change
+                    :placement "top end"
+                    :is-dense true
+                    :class (stl/css :import-export-menu)
+                    :trigger
+                    (mf/html
+                     [:> button* {:variant "secondary"
+                                  :type "button"
+                                  :on-click toggle-menu
+                                  :icon i/import-export}
+                      (tr "shortcuts.import-export")])}
+          [:> menu-item* {:id "import"
+                          :on-action on-import-file}
+           (tr "labels.import")]
           (when has-custom-shortcuts
-            [:> dropdown-menu-item* {:class (stl/css :import-export-menu-item)
-                                     :on-click on-export}
+            [:> menu-item* {:id "export"
+                            :on-action on-export}
              (tr "labels.export")])]]
 
         [:input

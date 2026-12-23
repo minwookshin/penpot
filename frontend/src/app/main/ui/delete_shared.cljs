@@ -11,13 +11,13 @@
    [app.main.data.modal :as modal]
    [app.main.repo :as rp]
    [app.main.store :as st]
+   [app.main.ui.ds.buttons.button :refer [button*]]
+   [app.main.ui.ds.layout.modal :refer [modal-header* modal-content* modal-footer*]]
    [app.main.ui.ds.notifications.context-notification :refer [context-notification*]]
-   [app.main.ui.icons :as deprecated-icon]
+   [app.main.ui.modal :refer [dialog*]]
    [app.util.dom :as dom]
    [app.util.i18n :as i18n :refer [tr]]
-   [app.util.keyboard :as k]
    [beicon.v2.core :as rx]
-   [goog.events :as events]
    [rumext.v2 :as mf]))
 
 (def ^:private noop (constantly nil))
@@ -59,21 +59,33 @@
 
         hint         (tr "modals.delete-unpublish-shared-confirm.activated.hint" (i18n/c count-files))
 
-        accept-fn
+        accept
         (mf/use-fn
          (mf/deps on-accept)
-         (fn [event]
-           (dom/prevent-default event)
+         (fn []
            (st/emit! (modal/hide))
            (on-accept)))
 
-        cancel-fn
+        accept-fn
         (mf/use-fn
-         (mf/deps on-cancel)
+         (mf/deps accept)
          (fn [event]
            (dom/prevent-default event)
+           (accept)))
+
+        cancel
+        (mf/use-fn
+         (mf/deps on-cancel)
+         (fn []
            (st/emit! (modal/hide))
-           (on-cancel)))]
+           (on-cancel)))
+
+        cancel-fn
+        (mf/use-fn
+         (mf/deps cancel)
+         (fn [event]
+           (dom/prevent-default event)
+           (cancel)))]
 
     (mf/with-effect [ids]
       (->> (rx/from ids)
@@ -84,54 +96,40 @@
            (rx/reduce conj [])
            (rx/subs! #(reset! references* %))))
 
-    (mf/with-effect [accept-fn]
-      (letfn [(on-keydown [event]
-                (when (k/enter? event)
-                  (dom/prevent-default event)
-                  (dom/stop-propagation event)
-                  (accept-fn)))]
-        (let [key (events/listen js/document "keydown" on-keydown)]
-          (partial events/unlistenByKey key))))
+    [:> dialog* {:size "medium"
+                 :on-close cancel
+                 :on-enter accept}
+     [:> modal-header* {:title title}]
 
-    [:div {:class (stl/css :modal-overlay)}
-     [:div {:class (stl/css :modal-container)}
-      [:div {:class (stl/css :modal-header)}
-       [:h2 {:class (stl/css :modal-title)} title]
-       [:button {:class (stl/css :modal-close-btn)
-                 :on-click cancel-fn} deprecated-icon/close]]
+     [:> modal-content* {:class (stl/css :modal-content)}
+      (when (and (string? subtitle) (not= subtitle ""))
+        [:h3 {:class (stl/css :modal-subtitle)}  subtitle])
+      (when (not= 0 count-libraries)
+        (if (pos? (count references))
+          [:*
+           (when (and (string? scd-msg) (not= scd-msg ""))
+             [:p {:class (stl/css :modal-scd-msg)} scd-msg])
 
-      [:div {:class (stl/css :modal-content)}
-       (when (and (string? subtitle) (not= subtitle ""))
-         [:h3 {:class (stl/css :modal-subtitle)}  subtitle])
-       (when (not= 0 count-libraries)
-         (if (pos? (count references))
-           [:*
-            (when (and (string? scd-msg) (not= scd-msg ""))
-              [:p {:class (stl/css :modal-scd-msg)} scd-msg])
+           [:ul {:class (stl/css :element-list)}
+            (for [[file-id file-name] references]
+              [:li {:class (stl/css :list-item)
+                    :key (dm/str file-id)}
+               [:span "- " file-name]])]
+           (when (and (string? hint) (not= hint ""))
+             [:> context-notification* {:level :info
+                                        :appearance :ghost}
+              hint])]
+          [:*
+           [:h3 {:class (stl/css :modal-msg)} no-files-msg]]))]
 
-            [:ul {:class (stl/css :element-list)}
-             (for [[file-id file-name] references]
-               [:li {:class (stl/css :list-item)
-                     :key (dm/str file-id)}
-                [:span "- " file-name]])]
-            (when (and (string? hint) (not= hint ""))
-              [:> context-notification* {:level :info
-                                         :appearance :ghost}
-               hint])]
-           [:*
-            [:h3 {:class (stl/css :modal-msg)} no-files-msg]]))]
+     [:> modal-footer* {}
+      (when-not (= cancel-label :omit)
+        [:> button* {:variant "secondary"
+                     :type "button"
+                     :on-click cancel-fn}
+         cancel-label])
 
-      [:div {:class (stl/css :modal-footer)}
-       [:div {:class (stl/css :action-buttons)}
-        (when-not (= cancel-label :omit)
-          [:input {:class (stl/css :cancel-button)
+      [:> button* {:variant (if (= accept-style :danger) "destructive" "primary")
                    :type "button"
-                   :value cancel-label
-                   :on-click cancel-fn}])
-
-        [:input {:class (stl/css-case :accept-btn true
-                                      :danger (= accept-style :danger)
-                                      :primary (= accept-style :primary))
-                 :type "button"
-                 :value accept-label
-                 :on-click accept-fn}]]]]]))
+                   :on-click accept-fn}
+       accept-label]]]))

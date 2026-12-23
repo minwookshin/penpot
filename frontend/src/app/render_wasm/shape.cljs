@@ -9,12 +9,13 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
+   [app.common.render-wasm.api.select :as wselect]
+   [app.common.render-wasm.svg-derived :as svg-derived]
    [app.common.transit :as t]
    [app.common.types.shape :as shape]
    [app.common.types.shape.layout :as ctl]
    [app.main.refs :as refs]
    [app.render-wasm.api :as api]
-   [app.render-wasm.svg-filters :as svg-filters]
    [beicon.v2.core :as rx]
    [cljs.core :as c]
    [cuerdas.core :as str]))
@@ -22,6 +23,7 @@
 (declare ^:private impl-assoc)
 (declare ^:private impl-conj)
 (declare ^:private impl-dissoc)
+(declare ^:private impl-set-attrs)
 
 (defn shape-in-current-page?
   "Check if a shape is in the current page by looking up the current page objects"
@@ -43,6 +45,10 @@
 
   ;; Marker protocol
   shape/IShape
+
+  shape/IShapeAttrs
+  (-set-attrs [coll attrs]
+    (impl-set-attrs coll attrs))
 
   c/IWithMeta
   (-with-meta [_ meta]
@@ -76,7 +82,17 @@
 
   c/ICounted
   (-count [_]
-    (+ 1 (count delegate)))
+    (+ 2 (count delegate)))
+
+  c/IKVReduce
+  (-kv-reduce [_ f init]
+    (let [acc (f init :id id)]
+      (if (reduced? acc)
+        @acc
+        (let [acc (f acc :type type)]
+          (if (reduced? acc)
+            @acc
+            (reduce-kv f acc delegate))))))
 
   c/ILookup
   (-lookup [coll k]
@@ -130,8 +146,8 @@
   [shape k]
   (when (api/initialized?)
     (let [shape (case k
-                  :svg-attrs (svg-filters/apply-svg-derived (assoc shape :svg-attrs (get shape :svg-attrs)))
-                  (:fills :blur :shadow) (svg-filters/apply-svg-derived shape)
+                  :svg-attrs (svg-derived/apply-svg-derived (assoc shape :svg-attrs (get shape :svg-attrs)))
+                  (:fills :blur :shadow) (svg-derived/apply-svg-derived shape)
                   shape)
           v  (get shape k)
           id (get shape :id)]
@@ -152,7 +168,7 @@
         (do
           (api/set-shape-selrect v)
           (when (cfh/svg-raw-shape? shape)
-            (api/set-shape-svg-raw-content (api/get-static-markup shape))))
+            (api/set-shape-svg-raw-content (api/get-static-markup shape @refs/workspace-page-objects))))
 
         :show-content
         (if (cfh/frame-shape? shape)
@@ -179,6 +195,9 @@
 
         :hidden
         (api/set-shape-hidden v)
+
+        :hide-fill-on-export
+        (api/set-shape-hide-fill-on-export (boolean v))
 
         :shapes
         (api/set-shape-children v)
@@ -235,6 +254,10 @@
           (api/set-shape-background-blur (:background-blur shape))
           (api/set-shape-shadows (:shadow shape)))
 
+        :grids
+        (when (cfh/frame-shape? shape)
+          (api/set-shape-grids v))
+
         :masked-group
         (when (cfh/group-shape? shape)
           (api/set-masked (boolean (:masked-group shape))))
@@ -246,7 +269,7 @@
           (api/set-shape-path-content v)
 
           (cfh/svg-raw-shape? shape)
-          (api/set-shape-svg-raw-content (api/get-static-markup shape))
+          (api/set-shape-svg-raw-content (api/get-static-markup shape @refs/workspace-page-objects))
 
           (cfh/text-shape? shape)
           (let [text-content-pending (api/set-shape-text-content id v)
@@ -321,7 +344,7 @@
   (let [shape-id (dm/get-prop shape :id)]
     (if (shape-in-current-page? shape-id)
       (do
-        (api/use-shape shape-id)
+        (wselect/use-shape shape-id)
         (->> properties
              (mapcat #(set-wasm-attr! shape %))
              (d/index-by :key :callback)
@@ -347,10 +370,27 @@
 ;; `conj` empty set initialization
 (def conj* (fnil conj (d/ordered-set)))
 
+(defn- track-change!
+  [self k]
+  (when-let [changes shape/*shape-changes*]
+    (let [id (:id self)]
+      (.set changes id (conj* (.get changes id) k)))))
+
+(defn- assoc-delegate
+  "Keeps an array map delegate as an array map when adding a new key."
+  [delegate k v]
+  (if (and (instance? PersistentArrayMap delegate)
+           (not (contains? delegate k)))
+    (PersistentArrayMap. (meta delegate)
+                         (inc (count delegate))
+                         (doto (aclone (.-arr ^PersistentArrayMap delegate))
+                           (.push k v))
+                         nil)
+    (assoc delegate k v)))
+
 (defn- impl-assoc
   [self k v]
-  (when shape/*shape-changes*
-    (vswap! shape/*shape-changes* update (:id self) conj* k))
+  (track-change! self k)
 
   (case k
     :id
@@ -363,7 +403,7 @@
                  (.-delegate ^ShapeProxy self))
 
     (let [delegate  (.-delegate ^ShapeProxy self)
-          delegate' (assoc delegate k v)]
+          delegate' (assoc-delegate delegate k v)]
       (if (identical? delegate' delegate)
         self
         (ShapeProxy. (.-id ^ShapeProxy self)
@@ -378,8 +418,7 @@
 
 (defn- impl-dissoc
   [self k]
-  (when shape/*shape-changes*
-    (vswap! shape/*shape-changes* update (:id self) conj* k))
+  (track-change! self k)
 
   (case k
     :id
@@ -400,6 +439,56 @@
                      (.-type ^ShapeProxy self)
                      delegate')))))
 
+(defn- array-key-index
+  "Index of the keyword `k` in `arr`, the keys and values of an array map, or
+  -1."
+  [arr k]
+  (let [len (alength arr)]
+    (loop [i 0]
+      (cond
+        (>= i len)                       -1
+        (keyword-identical? k (aget arr i)) i
+        :else                            (recur (+ i 2))))))
+
+(defn- impl-set-attrs
+  "`self` with `attrs`, pairs of attribute and value, set with one copy of its
+  array map delegate. `:id`, `:type`, nil values (removals) and other
+  delegates go through `impl-assoc` and `impl-dissoc`."
+  [self attrs]
+  (loop [shape self
+         arr   nil
+         attrs (seq attrs)]
+    (let [flush (fn []
+                  (if arr
+                    (ShapeProxy. (.-id ^ShapeProxy shape)
+                                 (.-type ^ShapeProxy shape)
+                                 (PersistentArrayMap. (meta (.-delegate ^ShapeProxy shape))
+                                                      (/ (alength arr) 2)
+                                                      arr
+                                                      nil))
+                    shape))]
+      (if-let [[k v] (first attrs)]
+        (if (or (nil? v)
+                (= k :id)
+                (= k :type)
+                (not (keyword? k))
+                (not (instance? PersistentArrayMap (.-delegate ^ShapeProxy shape))))
+          (let [shape (flush)]
+            (recur (if (nil? v) (impl-dissoc shape k) (impl-assoc shape k v))
+                   nil
+                   (next attrs)))
+          (let [src (or arr (.-arr ^PersistentArrayMap (.-delegate ^ShapeProxy shape)))
+                idx (array-key-index src k)]
+            (track-change! shape k)
+            (if (and (>= idx 0) (identical? v (aget src (inc idx))))
+              (recur shape arr (next attrs))
+              (let [arr (or arr (aclone src))]
+                (if (neg? idx)
+                  (.push arr k v)
+                  (aset arr (inc idx) v))
+                (recur shape arr (next attrs))))))
+        (flush)))))
+
 (defn- impl-conj
   [self entry]
   (if (vector? entry)
@@ -413,18 +502,19 @@
                    (next es))
             (throw (js/Error. "conj on a map takes map entries or seqables of map entries"))))))))
 
-(def ^:private xf:without-id-and-type
-  (remove (fn [kvpair]
-            (let [k (key kvpair)]
-              (or (= k :id)
-                  (= k :type))))))
-
 (defn create-shape
-  "Instantiate a shape from a map"
+  "Instantiate a shape from a map. The delegate is an array map because
+  it takes far less memory than a hash map for shape-sized maps."
   [attrs]
-  (ShapeProxy. (:id attrs)
-               (:type attrs)
-               (into {} xf:without-id-and-type attrs)))
+  (let [arr (reduce-kv (fn [arr k v]
+                         (when-not (or (= k :id) (= k :type))
+                           (.push arr k v))
+                         arr)
+                       #js []
+                       attrs)]
+    (ShapeProxy. (:id attrs)
+                 (:type attrs)
+                 (PersistentArrayMap. nil (/ (alength arr) 2) arr nil))))
 
 (t/add-handlers!
  ;; We only add a write handler, read handler uses the dynamic dispatch

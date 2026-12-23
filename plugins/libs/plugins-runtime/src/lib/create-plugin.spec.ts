@@ -83,6 +83,7 @@ describe('createPlugin', () => {
       manifest,
       expect.any(Function),
       expect.any(Function),
+      undefined,
     );
     expect(createSandbox).toHaveBeenCalledWith(mockPluginManager, undefined);
     expect(mockSandbox.evaluate).toHaveBeenCalled();
@@ -100,6 +101,18 @@ describe('createPlugin', () => {
     onClose();
 
     expect(mockSandbox.cleanGlobalThis).toHaveBeenCalled();
+    expect(onCloseCallback).toHaveBeenCalled();
+  });
+
+  it('should call onCloseCallback even when cleaning globalThis throws', async () => {
+    vi.mocked(mockSandbox.cleanGlobalThis).mockImplementation(() => {
+      throw new Error('Cleanup error');
+    });
+    await createPlugin(mockContext, manifest, onCloseCallback);
+
+    const onClose = vi.mocked(createPluginManager).mock.calls[0][2];
+
+    expect(() => onClose()).toThrow('Cleanup error');
     expect(onCloseCallback).toHaveBeenCalled();
   });
 

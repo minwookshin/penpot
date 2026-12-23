@@ -5,23 +5,69 @@
 ;; Copyright (c) KALEIDOS SUBSIDIARY SL
 (ns frontend-tests.logic.pasting-in-containers-test
   (:require
+   [app.common.data :as d]
+   [app.common.files.changes-builder :as pcb]
+   [app.common.files.helpers :as cfh]
+   [app.common.files.validate :as cfv]
+   [app.common.geom.point :as gpt]
+   [app.common.logic.libraries :as cll]
    [app.common.test-helpers.components :as cthc]
    [app.common.test-helpers.compositions :as ctho]
    [app.common.test-helpers.files :as cthf]
    [app.common.test-helpers.ids-map :as cthi]
    [app.common.test-helpers.shapes :as cths]
    [app.common.test-helpers.variants :as thv]
+   [app.common.transit :as transit]
    [app.common.types.component :as ctk]
+   [app.common.types.fills :as types.fills]
+   [app.common.types.pages-list :as ctpl]
+   [app.common.types.shape :as cts]
+   [app.common.types.shape-tree :as ctst]
    [app.common.uuid :as uuid]
+   [app.main.data.notifications :as ntf]
    [app.main.data.workspace :as dw]
+   [app.main.data.workspace.clipboard :as dwcp]
+   [app.main.data.workspace.groups :as dwgr]
    [app.main.data.workspace.selection :as dws]
+   [app.main.data.workspace.shapes :as dwsh]
+   [app.main.data.workspace.svg-upload :as dwsvg]
+   [app.main.data.workspace.undo :as dwu]
+   [app.main.streams :as ms]
+   [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
+   [cognitect.transit :as tjson]
    [cuerdas.core :as str]
+   [frontend-tests.helpers.async :as tha]
    [frontend-tests.helpers.pages :as thp]
-   [frontend-tests.helpers.state :as ths]))
+   [frontend-tests.helpers.state :as ths]
+   [frontend-tests.tokens.helpers.state :as tohs]
+   [potok.v2.core :as ptk]))
+
+(defonce ^:private original-navigator-clipboard
+  (unchecked-get js/navigator "clipboard"))
+
+(defn- restore-navigator-clipboard!
+  []
+  (unchecked-set js/navigator "clipboard" original-navigator-clipboard))
+
+(defn- install-read-clipboard!
+  "Install a `navigator.clipboard` stub serving `text` as a single
+  text/plain item, so `from-navigator` resolves it through the usual
+  transit decoding."
+  [text]
+  (unchecked-set
+   js/navigator "clipboard"
+   #js {:read (fn []
+                (js/Promise.resolve
+                 #js [#js {:types #js ["text/plain"]
+                           :getType (fn [_mime]
+                                      (js/Promise.resolve
+                                       #js {:size (count text)
+                                            :text (fn [] (js/Promise.resolve text))}))}]))}))
 
 (t/use-fixtures :each
-  {:before thp/reset-idmap!})
+  {:before thp/reset-idmap!
+   :after restore-navigator-clipboard!})
 
 ;; Related .penpot file: common/test/cases/remove-swap-slots.penpot
 (defn- setup-file
@@ -667,3 +713,948 @@
            ;;There was 3 components, now there are still 3
            (t/is (= 3 (count components)))
            (t/is (= 3 (count components')))))))))
+
+(t/deftest paste-with-unloaded-page-is-noop
+  "Pasting while the page is not loaded (e.g. right after opening the workspace) is ignored instead of crashing"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :frame-blue {:name "frame-blue"}))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page       (cthf/current-page file)
+          page-id    (cthf/current-page-id file)
+          file-id    (:id file)
+          frame-blue (cths/get-shape file :frame-blue)
+          features   #{}
+          version    67
+
+          pdata      (thp/simulate-copy-shape #{(:id frame-blue)} (:objects page) {(:id  file) file} page file features version)
+
+          drop-page  (ptk/reify ::drop-current-page
+                       ptk/UpdateEvent
+                       (update [_ state]
+                         (update-in state [:files file-id :data :pages-index] dissoc page-id)))
+
+          events
+          [drop-page
+           (dw/paste-shapes pdata)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file' (ths/get-file-from-state new-state)
+               page' (cthf/current-page file')]
+
+           ;; ==== Check
+           ;; The page is still not loaded and nothing was pasted anywhere
+           (t/is (some? file'))
+           (t/is (nil? page'))))))))
+
+(t/deftest paste-with-detached-selection-pastes-by-position
+  "Pasting with a selection of shapes detached from the shape tree falls back to pasting at the pointer position"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :frame-red {:name "frame-red"})
+                       (ctho/add-frame :frame-blue {:name "frame-blue"}))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page       (cthf/current-page file)
+          page-id    (cthf/current-page-id file)
+          file-id    (:id file)
+          frame-red  (cths/get-shape file :frame-red)
+          frame-blue (cths/get-shape file :frame-blue)
+          features   #{}
+          version    67
+
+          pdata      (thp/simulate-copy-shape #{(:id frame-blue)} (:objects page) {(:id  file) file} page file features version)
+
+          ;; Detach the selected shape from the tree (it stays in the
+          ;; objects map but is no longer reachable from the root)
+          detach-and-select (ptk/reify ::detach-and-select
+                              ptk/UpdateEvent
+                              (update [_ state]
+                                (-> state
+                                    (update-in [:files file-id :data :pages-index page-id :objects uuid/zero :shapes]
+                                               (fn [shapes] (vec (remove #(= % (:id frame-red)) shapes))))
+                                    (assoc-in [:workspace-local :selected] #{(:id frame-red)}))))
+
+          _          (rx/push! ms/mouse-position (gpt/point 1000 1000))
+
+          events
+          [detach-and-select
+           (dw/paste-shapes pdata)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (rx/push! ms/mouse-position nil)
+         (let [;; ==== Get
+               file'       (ths/get-file-from-state new-state)
+               page'       (cthf/current-page file')
+               frame-blue' (cths/get-shape file' :frame-blue)
+               copied'     (find-copied-shape frame-blue' page' uuid/zero)]
+
+           ;; ==== Check
+           ;; The copy lands at the pointer position on the root
+           (t/is (some? copied'))
+           (t/is (= 1000 (:x copied')))
+           (t/is (= 1000 (:y copied')))))))))
+
+(t/deftest paste-with-root-plus-orphan-selection-pastes-by-position
+  "Pasting with the root plus a shape orphaned from the objects map falls back to pasting at the pointer position"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :frame-blue {:name "frame-blue" :x 0 :y 0 :width 500 :height 500})
+                       (ctho/add-rect :rect1))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page       (cthf/current-page file)
+          page-id    (cthf/current-page-id file)
+          file-id    (:id file)
+          rect1      (cths/get-shape file :rect1)
+          frame-blue (cths/get-shape file :frame-blue)
+          features   #{}
+          version    67
+
+          pdata      (thp/simulate-copy-shape #{(:id frame-blue)} (:objects page) {(:id  file) file} page file features version)
+
+          ;; Orphan the shape (parent missing from the objects map and
+          ;; absent from the tree) and select it together with the root.
+          ;; clean-loops cannot prune either id, so there is no base
+          ;; shape and the frame branches cannot handle the selection.
+          detach-and-select (ptk/reify ::detach-and-select-root
+                              ptk/UpdateEvent
+                              (update [_ state]
+                                (-> state
+                                    (update-in [:files file-id :data :pages-index page-id :objects]
+                                               (fn [objects]
+                                                 (-> objects
+                                                     (update-in [uuid/zero :shapes]
+                                                                (fn [shapes]
+                                                                  (vec (remove #(= % (:id rect1)) shapes))))
+                                                     (update (:id rect1) assoc :parent-id (uuid/custom 9 9)))))
+                                    (assoc-in [:workspace-local :selected] #{uuid/zero (:id rect1)}))))
+
+          _          (rx/push! ms/mouse-position (gpt/point 1000 1000))
+
+          events
+          [detach-and-select
+           (dw/paste-shapes pdata)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (rx/push! ms/mouse-position nil)
+         (let [;; ==== Get
+               file'       (ths/get-file-from-state new-state)
+               page'       (cthf/current-page file')
+               frame-blue' (cths/get-shape file' :frame-blue)
+               copied'     (find-copied-shape frame-blue' page' uuid/zero)]
+
+           ;; ==== Check
+           ;; The copy lands at the pointer position on the root
+           (t/is (some? copied'))
+           (t/is (= 1000 (:x copied')))
+           (t/is (= 1000 (:y copied')))))))))
+
+(t/deftest paste-with-root-only-selection-stays-on-frame-path
+  "Pasting with only the root selected keeps using the frame branches, not the pointer fallback"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :frame-blue {:name "frame-blue" :x 0 :y 0 :width 500 :height 500}))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page       (cthf/current-page file)
+          frame-blue (cths/get-shape file :frame-blue)
+          features   #{}
+          version    67
+
+          pdata      (thp/simulate-copy-shape #{(:id frame-blue)} (:objects page) {(:id  file) file} page file features version)
+
+          select-root (ptk/reify ::select-root
+                        ptk/UpdateEvent
+                        (update [_ state]
+                          (assoc-in state [:workspace-local :selected] #{uuid/zero})))
+
+          ;; Push the pointer far away so a pointer fallback would be
+          ;; observable: the frame path must not land the copy here.
+          ;; (A naive plain `(nil? base)` fallback condition would.)
+          _          (rx/push! ms/mouse-position (gpt/point 1000 1000))
+
+          events
+          [select-root
+           (dw/paste-shapes pdata)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (rx/push! ms/mouse-position nil)
+         (let [;; ==== Get
+               file'       (ths/get-file-from-state new-state)
+               page'       (cthf/current-page file')
+               frame-blue' (cths/get-shape file' :frame-blue)
+               copied'     (find-copied-shape frame-blue' page' uuid/zero)]
+
+           ;; ==== Check
+           ;; The copy lands under the root through the frame path,
+           ;; away from the pointer position.
+           (t/is (some? copied'))
+           (t/is (= uuid/zero (:parent-id copied')))
+           (t/is (not (= 1000 (:x copied'))))))))))
+
+(t/deftest create-shape-with-detached-selection-uses-cursor-frame
+  "Creating a shape with a selection detached from the shape tree falls back to the frame under the cursor"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :frame-red {:name "frame-red" :x 1000 :y 1000 :width 100 :height 100})
+                       (ctho/add-frame :frame-blue {:name "frame-blue" :x 0 :y 0 :width 500 :height 500})
+                       (ctho/add-rect :rect1))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page-id    (cthf/current-page-id file)
+          file-id    (:id file)
+          rect1      (cths/get-shape file :rect1)
+          frame-blue (cths/get-shape file :frame-blue)
+
+          ;; Detach the selected shape from the tree (it stays in the
+          ;; objects map but is no longer reachable from the root)
+          detach-and-select (ptk/reify ::detach-and-select
+                              ptk/UpdateEvent
+                              (update [_ state]
+                                (-> state
+                                    (update-in [:files file-id :data :pages-index page-id :objects uuid/zero :shapes]
+                                               (fn [shapes] (vec (remove #(= % (:id rect1)) shapes))))
+                                    (assoc-in [:workspace-local :selected] #{(:id rect1)}))))
+
+          events
+          [detach-and-select
+           (dwsh/create-and-add-shape :rect 100 100 {:name "detached-rect"
+                                                     :width 50 :height 50
+                                                     :x 100 :y 100})]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file'  (ths/get-file-from-state new-state)
+               page'  (cthf/current-page file')
+               created' (->> (vals (:objects page'))
+                             (filter #(= (:name %) "detached-rect"))
+                             first)]
+
+           ;; ==== Check
+           ;; The shape is created inside the frame under the cursor
+           (t/is (some? created'))
+           (t/is (= (:id frame-blue) (:parent-id created')))))))))
+
+(t/deftest svg-upload-with-detached-selection-uses-cursor-frame
+  "Uploading an SVG with a selection detached from the shape tree falls back to the frame under the cursor"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :frame-red {:name "frame-red" :x 1000 :y 1000 :width 100 :height 100})
+                       (ctho/add-frame :frame-blue {:name "frame-blue" :x 0 :y 0 :width 500 :height 500})
+                       (ctho/add-rect :rect1))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page-id    (cthf/current-page-id file)
+          file-id    (:id file)
+          rect1      (cths/get-shape file :rect1)
+          frame-blue (cths/get-shape file :frame-blue)
+
+          ;; Detach the selected shape from the tree (it stays in the
+          ;; objects map but is no longer reachable from the root)
+          detach-and-select (ptk/reify ::detach-and-select-svg
+                              ptk/UpdateEvent
+                              (update [_ state]
+                                (-> state
+                                    (update-in [:files file-id :data :pages-index page-id :objects uuid/zero :shapes]
+                                               (fn [shapes] (vec (remove #(= % (:id rect1)) shapes))))
+                                    (assoc-in [:workspace-local :selected] #{(:id rect1)}))))
+
+          svg-data   {:name "test.svg"
+                      :attrs {:width 100 :height 100}
+                      :content [{:tag :rect
+                                 :attrs {:x "10" :y "10" :width "20" :height "20"}}]}
+
+          events
+          [detach-and-select
+           (dwsvg/add-svg-shapes nil svg-data (gpt/point 100 100) nil)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file'  (ths/get-file-from-state new-state)
+               page'  (cthf/current-page file')
+               created' (->> (vals (:objects page'))
+                             (filter #(= (:name %) "test"))
+                             first)]
+
+           ;; ==== Check
+           ;; The shape is created inside the frame under the cursor
+           (t/is (some? created'))
+           (t/is (= (:id frame-blue) (:parent-id created')))))))))
+
+(defn- svg-upload-in-group-events
+  "Group `rect`, select it again inside the group and upload an SVG at
+  `position`."
+  [rect position]
+  (let [svg-data {:name "test.svg"
+                  :attrs {:width 100 :height 100}
+                  :content [{:tag :rect
+                             :attrs {:x "10" :y "10" :width "20" :height "20"}}]}]
+    [(dws/select-shapes (d/ordered-set (:id rect)))
+     (dwgr/group-selected)
+     (dws/select-shapes (d/ordered-set (:id rect)))
+     (dwsvg/add-svg-shapes nil svg-data position nil)]))
+
+(defn- check-svg-in-group
+  [new-state expected-frame-id]
+  (let [file'   (ths/get-file-from-state new-state)
+        objects (:objects (cthf/current-page file'))
+        svg'    (->> (vals objects)
+                     (filter #(= (:name %) "test"))
+                     first)
+        parent' (get objects (:parent-id svg'))]
+    ;; The shape is created inside the group, with the group's frame
+    (t/is (some? svg'))
+    (t/is (= :group (:type parent')))
+    (t/is (= expected-frame-id (:frame-id svg')))
+    (t/is (= (:frame-id parent') (:frame-id svg')))
+    (cthf/validate-file! file')))
+
+(t/deftest svg-upload-in-group-inside-board-uses-group-frame
+  "Uploading an SVG with a selection inside a grouped board child keeps the board as frame, even with the cursor outside it"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file   (-> (cthf/sample-file :file1)
+                     (ctho/add-frame :board {:name "board" :x 0 :y 0 :width 500 :height 500})
+                     (cths/add-sample-shape :rect1 :parent-label :board
+                                            :x 10 :y 10 :width 50 :height 50))
+          store  (ths/setup-store file)
+
+          ;; ==== Action
+          events (svg-upload-in-group-events (cths/get-shape file :rect1)
+                                             (gpt/point 2000 2000))]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (check-svg-in-group new-state (:id (cths/get-shape file :board))))))))
+
+(t/deftest svg-upload-in-group-at-root-uses-group-frame
+  "Uploading an SVG with a selection inside a group at the root keeps the root as frame, even with the cursor over a board"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file   (-> (cthf/sample-file :file1)
+                     (ctho/add-frame :board {:name "board" :x 1000 :y 1000 :width 500 :height 500})
+                     (cths/add-sample-shape :rect1 :x 10 :y 10 :width 50 :height 50))
+          store  (ths/setup-store file)
+
+          ;; ==== Action
+          events (svg-upload-in-group-events (cths/get-shape file :rect1)
+                                             (gpt/point 1200 1200))]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (check-svg-in-group new-state uuid/zero))))))
+
+(t/deftest svg-upload-in-board-keeps-parent-board
+  "Uploading an SVG with a shape selected directly in a board keeps that board as frame, even with the cursor over another board"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :board-a {:name "board-a" :x 0 :y 0 :width 500 :height 500})
+                       (ctho/add-frame :board-b {:name "board-b" :x 1000 :y 1000 :width 500 :height 500})
+                       (cths/add-sample-shape :rect1 :parent-label :board-a
+                                              :x 10 :y 10 :width 50 :height 50))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          svg-data {:name "test.svg"
+                    :attrs {:width 100 :height 100}
+                    :content [{:tag :rect
+                               :attrs {:x "10" :y "10" :width "20" :height "20"}}]}
+
+          events   [(dws/select-shapes (d/ordered-set (:id (cths/get-shape file :rect1))))
+                    (dwsvg/add-svg-shapes nil svg-data (gpt/point 1200 1200) nil)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file'   (ths/get-file-from-state new-state)
+               objects (:objects (cthf/current-page file'))
+               svg'    (->> (vals objects)
+                            (filter #(= (:name %) "test"))
+                            first)
+               board-a (cths/get-shape file :board-a)]
+
+           ;; ==== Check
+           (t/is (some? svg'))
+           (t/is (= (:id board-a) (:frame-id svg')))
+           (t/is (= (:id board-a) (:parent-id svg')))
+           (cthf/validate-file! file')))))))
+
+(def ^:private svg-test-data
+  {:name "test.svg"
+   :attrs {:width 100 :height 100}
+   :content [{:tag :rect
+              :attrs {:x "10" :y "10" :width "20" :height "20"}}]})
+
+(defn- find-uploaded-svg
+  [objects]
+  (->> (vals objects)
+       (filter #(= (:name %) "test"))
+       first))
+
+(defn- add-variants-for-svg-upload
+  "Variant set whose board is 100x100 and whose variants leave free space
+  inside it."
+  [file]
+  (let [file  (thv/add-variant file :v01 :c01 :m01 :c02 :m02
+                               :variant1-params {:x 0 :y 0 :width 40 :height 40}
+                               :variant2-params {:x 50 :y 0 :width 40 :height 40})
+        page  (cthf/current-page file)
+        board (cths/get-shape file :v01)
+        board (cts/setup-shape (-> board
+                                   (assoc :x 0 :y 0 :width 100 :height 100)
+                                   (dissoc :selrect :points)))]
+    (update file :data ctpl/update-page (:id page) #(ctst/set-shape % board))))
+
+(defn- check-svg-outside-variant-board
+  [new-state file]
+  (let [file'    (ths/get-file-from-state new-state)
+        objects  (:objects (cthf/current-page file'))
+        svg'     (find-uploaded-svg objects)
+        board-id (:id (cths/get-shape file :v01))
+        board'   (get objects board-id)]
+    (t/is (some? svg'))
+    (t/is (= (:parent-id board') (:parent-id svg')))
+    (t/is (= (:frame-id board') (:frame-id svg')))
+    (t/is (= (set (:shapes board'))
+             #{(:id (cths/get-shape file :m01)) (:id (cths/get-shape file :m02))}))
+    (cthf/validate-file! file')))
+
+(t/deftest svg-upload-with-variants-selected-skips-variant-board
+  "Uploading an SVG with several variants selected places it outside the variant board"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file   (-> (cthf/sample-file :file1)
+                     (add-variants-for-svg-upload))
+          store  (ths/setup-store file)
+
+          ;; ==== Action
+          events [(dws/select-shapes (d/ordered-set (:id (cths/get-shape file :m01))
+                                                    (:id (cths/get-shape file :m02))))
+                  (dwsvg/add-svg-shapes nil svg-test-data (gpt/point 1000 1000) nil)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (check-svg-outside-variant-board new-state file))))))
+
+(t/deftest svg-upload-on-empty-variant-board-area-skips-variant-board
+  "Uploading an SVG on an empty area of a variant board places it outside the board"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file   (-> (cthf/sample-file :file1)
+                     (add-variants-for-svg-upload))
+          store  (ths/setup-store file)
+
+          ;; ==== Action
+          events [(dwsvg/add-svg-shapes nil svg-test-data (gpt/point 80 80) nil)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (check-svg-outside-variant-board new-state file))))))
+
+(t/deftest svg-upload-inside-variant-keeps-variant
+  "Uploading an SVG inside a variant keeps that variant as parent"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file   (-> (cthf/sample-file :file1)
+                     (add-variants-for-svg-upload))
+          store  (ths/setup-store file)
+
+          ;; ==== Action
+          m01    (cths/get-shape file :m01)
+          events [(dwsvg/add-svg-shapes nil svg-test-data (gpt/point 20 20) nil)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file' (ths/get-file-from-state new-state)
+               svg'  (find-uploaded-svg (:objects (cthf/current-page file')))]
+
+           ;; ==== Check
+           (t/is (some? svg'))
+           (t/is (= (:id m01) (:parent-id svg')))
+           (t/is (= (:id m01) (:frame-id svg')))
+           (cthf/validate-file! file')))))))
+
+(t/deftest svg-upload-on-component-copy-skips-copy
+  "Uploading an SVG on a component copy places it next to the copy"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file   (-> (cthf/sample-file :file1)
+                     (ctho/add-simple-component-with-copy
+                      :c01 :main :main-child :copy
+                      :main-root-params {:width 100 :height 100}))
+          store  (ths/setup-store file)
+
+          ;; ==== Action
+          copy   (cths/get-shape file :copy)
+          events [(dwsvg/add-svg-shapes nil svg-test-data
+                                        (gpt/point (+ (:x copy) 5) (+ (:y copy) 5))
+                                        nil)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file'    (ths/get-file-from-state new-state)
+               objects  (:objects (cthf/current-page file'))
+               svg'     (find-uploaded-svg objects)
+               copy'    (get objects (:id copy))
+               inside   (cfh/get-children-ids objects (:id copy))]
+
+           ;; ==== Check
+           (t/is (some? svg'))
+           (t/is (= (:parent-id copy') (:parent-id svg')))
+           (t/is (not-any? #(= % (:id svg')) inside))
+           (cthf/validate-file! file')))))))
+
+(def ^:private single-stop-gradient
+  {:type :linear :start-x 0 :start-y 0 :end-x 1 :end-y 1 :width 1
+   :stops [{:offset 0 :color "#ff0000"}]})
+
+(t/deftest ^:async shapes-paste-rejects-an-invalid-legacy-text-gradient
+  (let [file     (-> (cthf/sample-file :file1)
+                     (ctho/add-text :src "Pasted text"))
+        store    (ths/setup-store file)
+        shape    (cths/get-shape file :src)
+        id       (:id shape)
+        page     (cthf/current-page file)
+        payload  (-> (thp/simulate-copy-shape #{id} (:objects page)
+                                              {(:id file) file} page file (:features @store) 67)
+                     (assoc :file-id (uuid/next))
+                     (assoc-in [:objects id :content :children 0 :children 0 :children 0 :fill-color-gradient]
+                               (assoc single-stop-gradient :stops [])))
+        event    (#'dwcp/paste-transit-shapes payload)
+        events   (atom [])]
+    (await (tha/observe (ptk/watch event @store nil)
+                        :on-next #(swap! events conj (ptk/type %))))
+    (t/is (= [::ntf/show] @events))))
+
+(t/deftest shapes-paste-ignores-invalid-gradients-in-discarded-position-data
+  (t/async
+    done
+    (let [file    (-> (cthf/sample-file :file1)
+                      (ctho/add-frame :board)
+                      (ctho/add-text :src "Pasted text"))
+          store   (ths/setup-store file)
+          page    (cthf/current-page file)
+          id      (cthi/id :src)
+          payload (-> (thp/simulate-copy-shape #{id} (:objects page)
+                                               {(:id file) file} page file #{} 67)
+                      (assoc-in [:objects id :position-data]
+                                [{:x 0 :y 0 :width 10 :height 10
+                                  :fills [{:fill-color-gradient (assoc single-stop-gradient :stops [])}]}]))]
+      (ths/run-store
+       store done
+       [(dws/select-shape (cthi/id :board))
+        (dw/paste-shapes payload)]
+       (fn [new-state]
+         (let [file' (ths/get-file-from-state new-state)
+               board (cths/get-shape file' :board)
+               pasted (get-in (cthf/current-page file') [:objects (first (:shapes board))])]
+           (t/is (= :text (:type pasted)))
+           (t/is (nil? (:position-data pasted)))))))))
+
+(defn- read-clipboard-paste
+  [store payload]
+  (install-read-clipboard! (transit/encode-str payload {:type :json-verbose}))
+  (tha/->promise (ptk/watch (dw/paste-from-clipboard) @store nil)))
+
+(t/deftest ^:async clipboard-paste-rejects-tagged-invalid-text-fills-instead-of-pasting-json
+  (let [file     (-> (cthf/sample-file :file1)
+                     (ctho/add-text :src "Pasted text"))
+        store    (ths/setup-store file)
+        page     (cthf/current-page file)
+        id       (cthi/id :src)
+        invalid  (tjson/tagged-value "penpot/fills"
+                                     [{:fill-color-gradient (assoc single-stop-gradient :stops [])}])
+        payload  (-> (thp/simulate-copy-shape #{id} (:objects page)
+                                              {(:id file) file} page file (:features @store) 67)
+                     (assoc-in [:objects id :content :children 0 :children 0 :children 0 :fills] invalid))
+        paste    (await (read-clipboard-paste store payload))
+        events   (atom [])]
+    (await (tha/observe (ptk/watch paste @store nil)
+                        :on-next #(swap! events conj (ptk/type %))))
+    (t/is (= [::ntf/show] @events))))
+
+(t/deftest ^:async clipboard-paste-discards-invalid-tagged-position-data-and-keeps-valid-fills
+  (let [file          (-> (cthf/sample-file :file1)
+                          (ctho/add-frame :board)
+                          (ctho/add-text :src "Pasted text"))
+        store         (ths/setup-store file)
+        page          (cthf/current-page file)
+        id            (cthi/id :src)
+        fills         (types.fills/from-plain [{:fill-color-gradient single-stop-gradient}])
+        invalid       (tjson/tagged-value "penpot/fills"
+                                          [{:fill-color-gradient (assoc single-stop-gradient :stops [])}])
+        payload       (-> (thp/simulate-copy-shape #{id} (:objects page)
+                                                   {(:id file) file} page file (:features @store) 67)
+                          (assoc-in [:objects id :content :children 0 :children 0 :children 0 :fills] fills)
+                          (assoc-in [:objects id :position-data]
+                                    [{:x 0 :y 0 :width 10 :height 10 :fills invalid}]))
+        paste         (await (read-clipboard-paste store payload))
+        get-pasted    (fn []
+                        (let [file  (ths/get-file-from-state @store)
+                              board (cths/get-shape file :board)]
+                          (get-in (cthf/current-page file) [:objects (first (:shapes board))])))]
+    (ptk/emit! store (dws/select-shape (cthi/id :board)) paste)
+    (await (tha/wait-for #(some? (get-pasted)) "the pasted text to appear in the board"))
+    (let [pasted (get-pasted)
+          span   (get-in pasted [:content :children 0 :children 0 :children 0])]
+      (t/is (= "Pasted text" (:text span)))
+      (t/is (nil? (:position-data pasted)))
+      (t/is (= (vec fills) (:fills span))))))
+
+(defn- props-paste-data
+  [props]
+  {:type :copied-props
+   :features #{"components/v2"}
+   :version 67
+   :props props
+   :images []})
+
+(defn- ^:async observe-props-paste
+  [props]
+  (let [file   (-> (cthf/sample-file :file1)
+                   (ctho/add-rect :rect1))
+        store  (ths/setup-store file)
+        rect   (cths/get-shape file :rect1)
+        state  (assoc-in @store [:workspace-local :selected] #{(:id rect)})
+        event  (#'dwcp/paste-transit-props (props-paste-data props))
+        events (atom [])]
+    (await (tha/observe (ptk/watch event state nil) :on-next #(swap! events conj %)))
+    @events))
+
+(t/deftest ^:async props-paste-rejects-a-fill-gradient-without-stops
+  (let [gradient (assoc single-stop-gradient :stops [])
+        events   (await (observe-props-paste {:fills [{:fill-color-gradient gradient}]
+                                              :opacity 0.5}))]
+    (t/is (= [] events))))
+
+(t/deftest ^:async props-paste-rejects-a-stroke-gradient-without-stops
+  (let [gradient (assoc single-stop-gradient :stops [])
+        stroke   {:stroke-color-gradient gradient :stroke-style :solid
+                  :stroke-width 1 :stroke-alignment :inner}
+        events   (await (observe-props-paste {:strokes [stroke]}))]
+    (t/is (= [] events))))
+
+(t/deftest props-paste-allows-binary-fills-with-one-gradient-stop
+  (let [fills (types.fills/from-plain [{:fill-color-gradient single-stop-gradient}])]
+    (t/is (dwcp/paste-data-valid? (props-paste-data {:fills fills})))))
+
+(t/deftest props-paste-rejects-a-list-of-fills
+  (t/is (not (dwcp/paste-data-valid?
+              (props-paste-data {:fills (list {:fill-color-gradient single-stop-gradient})})))))
+
+(t/deftest props-paste-rejects-a-list-of-strokes
+  (let [stroke {:stroke-color-gradient single-stop-gradient :stroke-style :solid
+                :stroke-width 1 :stroke-alignment :inner}]
+    (t/is (not (dwcp/paste-data-valid? (props-paste-data {:strokes (list stroke)}))))))
+
+(t/deftest props-paste-allows-omitting-or-clearing-paint
+  (t/is (dwcp/paste-data-valid? (props-paste-data {:opacity 0.5})))
+  (t/is (dwcp/paste-data-valid? (props-paste-data {:fills nil :strokes nil})))
+  (t/is (dwcp/paste-data-valid? (props-paste-data {:fills [] :strokes []}))))
+
+(t/deftest props-paste-with-unloaded-page-is-noop
+  "Pasting props while the page is not loaded is ignored instead of crashing"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-rect :rect1))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          page-id    (cthf/current-page-id file)
+          file-id    (:id file)
+          rect1      (cths/get-shape file :rect1)
+
+          props      {:fills (cths/sample-fills-color :fill-color "#ff0000")}
+          payload    (transit/encode-str {:type :copied-props
+                                          :features #{"components/v2"}
+                                          :version 67
+                                          :props props
+                                          :images []})
+          _          (install-read-clipboard! payload)
+
+          select-rect (ptk/reify ::select-rect-props
+                        ptk/UpdateEvent
+                        (update [_ state]
+                          (assoc-in state [:workspace-local :selected] #{(:id rect1)})))
+
+          drop-page  (ptk/reify ::drop-current-page-props
+                       ptk/UpdateEvent
+                       (update [_ state]
+                         (update-in state [:files file-id :data :pages-index] dissoc page-id)))
+
+          ;; The clipboard read resolves asynchronously, after run-store
+          ;; emits its events; settle the run on a timer so the paste
+          ;; pipeline (or its absence) has completed either way.
+          _          (js/setTimeout #(ptk/emit! store (ptk/data-event ::props-probe-done)) 250)
+          stopper    (fn [stream] (rx/filter (ptk/type? ::props-probe-done) stream))
+
+          events
+          [select-rect
+           drop-page
+           (dw/paste-selected-props)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file' (ths/get-file-from-state new-state)
+               page' (cthf/current-page file')]
+
+           ;; ==== Check
+           ;; The page is still not loaded and nothing was pasted anywhere
+           (t/is (some? file'))
+           (t/is (nil? page'))))
+       stopper))))
+
+(t/deftest props-paste-applies-props-on-loaded-page
+  "Pasting props on a loaded page applies them to the selection"
+  (t/async
+    done
+    (let [;; ==== Setup
+          file     (-> (cthf/sample-file :file1)
+                       (ctho/add-rect :rect1))
+          store    (ths/setup-store file)
+
+          ;; ==== Action
+          rect1      (cths/get-shape file :rect1)
+
+          props      {:fills (cths/sample-fills-color :fill-color "#ff0000")}
+          payload    (transit/encode-str {:type :copied-props
+                                          :features #{"components/v2"}
+                                          :version 67
+                                          :props props
+                                          :images []})
+          _          (install-read-clipboard! payload)
+
+          select-rect (ptk/reify ::select-rect-props-ok
+                        ptk/UpdateEvent
+                        (update [_ state]
+                          (assoc-in state [:workspace-local :selected] #{(:id rect1)})))
+
+          _          (js/setTimeout #(ptk/emit! store (ptk/data-event ::props-probe-ok)) 250)
+          stopper    (fn [stream] (rx/filter (ptk/type? ::props-probe-ok) stream))
+
+          events
+          [select-rect
+           (dw/paste-selected-props)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [;; ==== Get
+               file'  (ths/get-file-from-state new-state)
+               rect1' (cths/get-shape file' :rect1)]
+
+           ;; ==== Check
+           (t/is (= "#ff0000" (-> rect1' :fills first :fill-color)))))
+       stopper))))
+(defn- paste-fill-rect
+  "Pastes a fill-width rect into a board built with `board-attrs` and
+  calls `check` with the pasted rect and the board read back from the file."
+  [board-attrs check]
+  (t/async
+    done
+    (let [file     (-> (cthf/sample-file :file1)
+                       (ctho/add-frame :board (merge {:x 0 :y 0 :width 100 :height 40}
+                                                     board-attrs))
+                       (cths/add-sample-shape :src
+                                              :type :rect
+                                              :x 300 :y 0 :width 32 :height 16
+                                              :layout-item-h-sizing :fill
+                                              :layout-item-v-sizing :fix))
+          store    (ths/setup-store file)
+          page     (cthf/current-page file)
+          pdata    (thp/simulate-copy-shape #{(cthi/id :src)} (:objects page)
+                                            {(:id file) file} page file #{} 67)]
+      (ths/run-store
+       store done
+       [(dws/select-shape (cthi/id :board))
+        (dw/paste-shapes pdata)]
+       (fn [new-state]
+         (let [file'   (ths/get-file-from-state new-state)
+               board'  (cths/get-shape file' :board)
+               pasted' (->> (:shapes board')
+                            (map #(get-in (cthf/current-page file') [:objects %]))
+                            first)]
+           (check pasted' board')))))))
+
+(t/deftest paste-fill-shape-into-hug-board-keeps-its-size
+  (paste-fill-rect {:layout :flex
+                    :layout-flex-dir :row
+                    :layout-item-h-sizing :auto
+                    :layout-item-v-sizing :fix}
+                   (fn [pasted board]
+                     (t/is (= :fix (:layout-item-h-sizing pasted)))
+                     (t/is (= 32 (:width pasted)))
+                     (t/is (= :auto (:layout-item-h-sizing board))))))
+
+(t/deftest paste-fill-shape-into-fixed-board-keeps-fill
+  (paste-fill-rect {:layout :flex
+                    :layout-flex-dir :row
+                    :layout-item-h-sizing :fix
+                    :layout-item-v-sizing :fix}
+                   (fn [pasted _board]
+                     (t/is (= :fill (:layout-item-h-sizing pasted))))))
+
+(t/deftest paste-fill-shape-into-board-without-layout-keeps-sizing
+  (paste-fill-rect {}
+                   (fn [pasted _board]
+                     (t/is (= :fill (:layout-item-h-sizing pasted))))))
+
+(defn- outer-copy-file
+  "A file with a board `:dest` and a copy of Outer, which holds a nested
+  copy of Inner. When `stale?`, the Inner head of the Outer main is
+  detached without syncing the Outer copy."
+  [stale?]
+  (let [file (-> (cthf/sample-file :file1)
+                 (ctho/add-frame :dest {:name "dest"})
+                 (ctho/add-nested-component-with-copy :inner :inner-root :inner-child
+                                                      :outer :outer-root :inner-head
+                                                      :outer-copy))
+        page (cthf/current-page file)]
+    (if stale?
+      (cthf/apply-changes
+       file
+       (cll/generate-detach-instance
+        (-> (pcb/empty-changes nil)
+            (pcb/with-page page)
+            (pcb/with-objects (:objects page)))
+        page
+        {(:id file) file}
+        (cthi/id :inner-head))
+       :validate? false)
+      file)))
+
+(defn- paste-outer-copy
+  "Copies the Outer copy of `file`, pastes it into `:dest` and calls `check`
+  with the file after the paste. `extra-events` run after the paste."
+  [file extra-events check]
+  (t/async
+    done
+    (let [store (ths/setup-store file)
+          page  (cthf/current-page file)
+          pdata (thp/simulate-copy-shape #{(cthi/id :outer-copy)} (:objects page)
+                                         {(:id file) file} page file #{} 67)]
+      (ths/run-store
+       store done
+       (into [(tohs/watch-undo-stack)
+              (dws/select-shape (cthi/id :dest))
+              (dw/paste-shapes pdata)]
+             extra-events)
+       (fn [new-state]
+         (check (ths/get-file-from-state new-state)))))))
+
+(defn- pasted-outer-copy
+  [file]
+  (let [page  (cthf/current-page file)
+        dest  (cths/get-shape file :dest)]
+    (get-in page [:objects (first (:shapes dest))])))
+
+(t/deftest paste-stale-copy-repairs-pasted-shapes
+  (let [file (outer-copy-file true)]
+    (t/is (seq (cfv/validate-shape (cthi/id :outer-copy) file (cthf/current-page file) {})))
+    (paste-outer-copy
+     file []
+     (fn [file']
+       (let [page'   (cthf/current-page file')
+             pasted' (pasted-outer-copy file')]
+         (t/is (some? pasted'))
+         (t/is (empty? (cfv/validate-shape (:id pasted') file' page' {})))
+         (t/is (= (cths/get-shape file :outer-copy) (cths/get-shape file' :outer-copy)))
+         (t/is (= (cths/get-shape file :outer-root) (cths/get-shape file' :outer-root))))))))
+
+(t/deftest paste-valid-copy-keeps-refs
+  (let [file (outer-copy-file false)]
+    (paste-outer-copy
+     file []
+     (fn [file']
+       (let [page'     (cthf/current-page file')
+             pasted'   (pasted-outer-copy file')
+             original  (cths/get-shape file :outer-copy)
+             ref-keys  (fn [shape] (select-keys shape [:shape-ref :component-id :component-file]))
+             child-of  (fn [objects shape] (get objects (first (:shapes shape))))]
+         (t/is (empty? (cfv/validate-shape (:id pasted') file' page' {})))
+         (t/is (= (ref-keys original) (ref-keys pasted')))
+         (t/is (= (ref-keys (child-of (:objects (cthf/current-page file)) original))
+                  (ref-keys (child-of (:objects page') pasted')))))))))
+
+(t/deftest paste-stale-copy-undo-removes-pasted-shapes
+  (t/async
+    done
+    (let [file  (outer-copy-file true)
+          store (ths/setup-store file)
+          page  (cthf/current-page file)
+          pdata (thp/simulate-copy-shape #{(cthi/id :outer-copy)} (:objects page)
+                                         {(:id file) file} page file #{} 67)]
+      (ths/run-store
+       store identity
+       [(tohs/watch-undo-stack)
+        (dws/select-shape (cthi/id :dest))
+        (dw/paste-shapes pdata)]
+       (fn [new-state]
+         (let [file'   (ths/get-file-from-state new-state)
+               pasted' (pasted-outer-copy file')]
+           (t/is (some? pasted'))
+           (t/is (empty? (cfv/validate-shape (:id pasted') file' (cthf/current-page file') {}))))))
+
+      (ths/run-store
+       store done
+       [dwu/undo]
+       (fn [undone-state]
+         (let [file' (ths/get-file-from-state undone-state)]
+           (t/is (empty? (:shapes (cths/get-shape file' :dest))))
+           (t/is (= (set (keys (:objects (cthf/current-page file))))
+                    (set (keys (:objects (cthf/current-page file'))))))))
+       (tohs/stop-on ::dwu/undo)))))

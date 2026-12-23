@@ -14,8 +14,10 @@
    [app.common.schema :as sm]
    [app.common.time :as ct]
    [app.common.uri :as u]
+   [app.metrics :as mtx]
    [app.storage :as-alias sto]
    [app.storage.impl :as impl]
+   [app.storage.s3.metrics :as s3m]
    [app.storage.tmp :as tmp]
    [app.worker :as-alias wrk]
    [clojure.java.io :as io]
@@ -38,9 +40,12 @@
    software.amazon.awssdk.core.async.AsyncResponseTransformer
    software.amazon.awssdk.core.async.BlockingInputStreamAsyncRequestBody
    software.amazon.awssdk.core.client.config.ClientAsyncConfiguration
+   software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
    software.amazon.awssdk.core.ResponseBytes
+   software.amazon.awssdk.core.ResponseInputStream
    software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient
    software.amazon.awssdk.http.nio.netty.SdkEventLoopGroup
+   software.amazon.awssdk.metrics.MetricPublisher
    software.amazon.awssdk.regions.Region
    software.amazon.awssdk.services.s3.model.Delete
    software.amazon.awssdk.services.s3.model.DeleteObjectRequest
@@ -48,10 +53,12 @@
    software.amazon.awssdk.services.s3.model.DeleteObjectsResponse
    software.amazon.awssdk.services.s3.model.GetObjectRequest
    software.amazon.awssdk.services.s3.model.HeadObjectRequest
+   software.amazon.awssdk.services.s3.model.HeadObjectResponse
    software.amazon.awssdk.services.s3.model.NoSuchKeyException
    software.amazon.awssdk.services.s3.model.ObjectIdentifier
    software.amazon.awssdk.services.s3.model.PutObjectRequest
    software.amazon.awssdk.services.s3.model.S3Error
+   software.amazon.awssdk.services.s3.model.S3Exception
    software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest
    software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest
    software.amazon.awssdk.services.s3.presigner.S3Presigner
@@ -80,6 +87,7 @@
 (declare del-object)
 (declare del-object-in-bulk)
 (declare head-object)
+(declare probe-object)
 (declare build-s3-client)
 (declare build-s3-presigner)
 
@@ -94,7 +102,8 @@
    [::region {:optional true} :keyword]
    [::bucket {:optional true} ::sm/text]
    [::prefix {:optional true} ::sm/text]
-   [::endpoint {:optional true} ::sm/uri]])
+   [::endpoint {:optional true} ::sm/uri]
+   [::mtx/metrics ::mtx/metrics]])
 
 (defmethod ig/expand-key ::backend
   [k v]
@@ -209,6 +218,33 @@
         (throw result))
       true)))
 
+(defmethod impl/readable-object? :s3
+  [backend object]
+  (assert (valid-backend? backend) "expected a valid backend instance")
+  (let [result (p/await (probe-object backend object))]
+    (cond
+      (ex/instance? NoSuchKeyException result)
+      false
+
+      ;; A range on an empty object returns 416. Confirm it with HEAD rather
+      ;; than interpreting an arbitrary range error as proof of existence.
+      (= 416 (some-> ^S3Exception (ex/instance? S3Exception result) .statusCode))
+      (let [head (p/await (head-object backend object))]
+        (if (instance? HeadObjectResponse head)
+          true
+          (if (ex/exception? head)
+            (throw (or (ex/instance? S3Exception head) head))
+            (throw (ex-info "indeterminate S3 head response" {})))))
+
+      (ex/exception? result)
+      (throw (or (ex/instance? S3Exception result) result))
+
+      (instance? ResponseInputStream result)
+      (do (.abort ^ResponseInputStream result) true)
+
+      :else
+      (throw (ex-info "indeterminate S3 probe response" {})))))
+
 (defmethod impl/del-objects-in-bulk :s3
   [backend ids]
   (assert (valid-backend? backend) "expected a valid backend instance")
@@ -237,10 +273,20 @@
   (Region/of (name region)))
 
 (defn- build-s3-client
-  [{:keys [::region ::endpoint ::wrk/netty-io-executor]}]
+  [{:keys [::region ::endpoint ::wrk/netty-io-executor ::mtx/metrics]}]
+
+  ;; TODO: per-bucket S3 routing will introduce more physical targets;
+  ;; until then the target label is always :default. Do not add more
+  ;; target ids here until that plan lands.
   (let [creds-provider (DefaultCredentialsProvider/create)
+        publisher      (s3m/wrap-publisher metrics :default)
         aconfig  (-> (ClientAsyncConfiguration/builder)
                      (.build))
+
+        oconfig  (let [builder (ClientOverrideConfiguration/builder)]
+                   (.addMetricPublisher ^software.amazon.awssdk.core.client.config.ClientOverrideConfiguration$Builder builder
+                                        ^MetricPublisher publisher)
+                   (.build ^software.amazon.awssdk.core.client.config.ClientOverrideConfiguration$Builder builder))
 
         sconfig  (-> (S3Configuration/builder)
                      (cond-> (some? endpoint) (.pathStyleAccessEnabled true))
@@ -259,6 +305,7 @@
         client   (let [builder (S3AsyncClient/builder)
                        builder (.serviceConfiguration ^S3AsyncClientBuilder builder ^S3Configuration sconfig)
                        builder (.asyncConfiguration ^S3AsyncClientBuilder builder ^ClientAsyncConfiguration aconfig)
+                       builder (.overrideConfiguration ^S3AsyncClientBuilder builder ^ClientOverrideConfiguration oconfig)
                        builder (.httpClient ^S3AsyncClientBuilder builder ^NettyNioAsyncHttpClient hclient)
                        builder (.region ^S3AsyncClientBuilder builder (lookup-region region))
                        builder (.credentialsProvider ^S3AsyncClientBuilder builder creds-provider)
@@ -354,7 +401,7 @@
     ;; to the filesystem and then read with buffered inputstream; if
     ;; not, read the contento into memory using bytearrays.
     (if (> ^long size (* 1024 1024 2))
-      (let [path (tmp/tempfile :prefix "penpot.storage.s3." :min-age "6h")
+      (let [path (tmp/temp-path :prefix "penpot.storage.s3." :min-age "6h")
             rxf  (AsyncResponseTransformer/toFile ^Path path)]
         (->> (.getObject ^S3AsyncClient client
                          ^GetObjectRequest gor
@@ -375,6 +422,16 @@
                 (key (str prefix (impl/id->path id)))
                 (build))]
     (.headObject ^S3AsyncClient client ^HeadObjectRequest hor)))
+
+(defn- probe-object
+  [{:keys [::client ::bucket ::prefix]} {:keys [id]}]
+  (let [request (.. (GetObjectRequest/builder)
+                    (bucket bucket)
+                    (key (str prefix (impl/id->path id)))
+                    (range "bytes=0-0")
+                    (build))]
+    (.getObject ^S3AsyncClient client ^GetObjectRequest request
+                ^AsyncResponseTransformer (AsyncResponseTransformer/toBlockingInputStream))))
 
 (defn- get-object-bytes
   [{:keys [::client ::bucket ::prefix]} {:keys [id]}]

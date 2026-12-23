@@ -17,10 +17,10 @@
    [app.common.geom.shapes :as gsh]
    [app.common.logging :as log]
    [app.common.math :as mth]
+   [app.common.render-wasm.api.select :as wselect]
    [app.common.types.component :as ctk]
    [app.common.types.container :as ctn]
    [app.common.types.modifiers :as ctm]
-   [app.common.types.path :as path]
    [app.common.types.shape-tree :as ctst]
    [app.common.types.shape.attrs :refer [editable-attrs]]
    [app.common.types.shape.layout :as ctl]
@@ -28,10 +28,12 @@
    [app.main.data.helpers :as dsh]
    [app.main.data.workspace.comments :as-alias dwcm]
    [app.main.data.workspace.guides :as-alias dwg]
+   [app.main.data.workspace.reflow :as wrf]
    [app.main.data.workspace.shapes :as dwsh]
    [app.main.data.workspace.undo :as dwu]
    [app.main.features :as features]
    [app.main.streams :as ms]
+   [app.main.worker :as mw]
    [app.render-wasm.api :as wasm.api]
    [app.render-wasm.gesture :as wasm-gesture]
    [app.render-wasm.shape :as wasm.shape]
@@ -62,46 +64,6 @@
   []
   (when (wasm-gesture/try-end-interactive-transform!)
     (wasm.api/set-modifiers-end)))
-
-(def ^:private transform-attrs
-  #{:selrect
-    :points
-    :x
-    :y
-    :r1
-    :r2
-    :r3
-    :r4
-    :shadow
-    :blur
-    :background-blur
-    :strokes
-    :width
-    :height
-    :content
-    :transform
-    :transform-inverse
-    :rotation
-    :flip-x
-    :flip-y
-    :grow-type
-    :position-data
-    :layout-gap
-    :layout-padding
-    :layout-item-h-sizing
-    :layout-item-max-h
-    :layout-item-max-w
-    :layout-item-min-h
-    :layout-item-min-w
-    :layout-item-v-sizing
-    :layout-padding-type
-    :layout-item-margin
-    :layout-item-margin-type
-    :layout-grid-cells
-    :layout-grid-columns
-    :layout-grid-rows
-    :fills
-    :fill-image})
 
 ;; -- temporary modifiers -------------------------------------------
 
@@ -183,105 +145,123 @@
          (mth/close? (:height selrect) (:height transformed-selrect))
          orientation-unchanged?)))
 
+(defn- ids-with-children
+  "`ids` and all their descendants, each one visited once, also when `ids`
+  hold shapes and their descendants."
+  [objects ids]
+  (loop [pending (vec ids)
+         found   (transient #{})]
+    (if-let [id (peek pending)]
+      (let [pending (pop pending)]
+        (if (contains? found id)
+          (recur pending found)
+          (recur (into pending (dm/get-in objects [id :shapes]))
+                 (conj! found id))))
+      (persistent! found))))
+
+(defn- ignore-tree
+  "Map of the ids of the shapes in component copies among `ids` and their
+  descendants to the `check-delta` of each one against its component root.
+  `transform` gives a shape as it is after the change."
+  [objects ids transform]
+  (let [transformed (volatile! {})
+        transform*  (fn [shape]
+                      (let [id (dm/get-prop shape :id)]
+                        (or (get @transformed id)
+                            (let [shape' (transform shape)]
+                              (vswap! transformed assoc id shape')
+                              shape'))))]
+    (reduce (fn [ignore-tree id]
+              (let [shape (get objects id)
+                    root  (when (ctk/in-component-copy? shape)
+                            (if (:component-root shape)
+                              shape
+                              (ctn/get-component-shape objects shape {:allow-main? true})))]
+                (if (some? root)
+                  (assoc ignore-tree id (check-delta shape root (transform* shape) (transform* root)))
+                  ignore-tree)))
+            nil
+            (ids-with-children objects ids))))
+
 (defn calculate-ignore-tree
   "Retrieves a map with the flag `ignore-geometry?` given a tree of modifiers"
   [modif-tree objects]
+  (ignore-tree objects
+               (keys modif-tree)
+               #(gsh/transform-shape % (dm/get-in modif-tree [(dm/get-prop % :id) :modifiers]))))
 
-  (letfn [(get-ignore-tree
-            ([ignore-tree shape]
-             (let [shape-id (dm/get-prop shape :id)
-                   transformed-shape (gsh/transform-shape shape (dm/get-in modif-tree [shape-id :modifiers]))
-
-                   root
-                   (if (:component-root shape)
-                     shape
-                     (ctn/get-component-shape objects shape {:allow-main? true}))
-
-                   transformed-root
-                   (if (:component-root shape)
-                     transformed-shape
-                     (gsh/transform-shape root (dm/get-in modif-tree [(:id root) :modifiers])))]
-
-               (get-ignore-tree ignore-tree shape transformed-shape root transformed-root)))
-
-            ([ignore-tree shape root transformed-root]
-             (let [shape-id (dm/get-prop shape :id)
-                   transformed-shape (gsh/transform-shape shape (dm/get-in modif-tree [shape-id :modifiers]))]
-               (get-ignore-tree ignore-tree shape transformed-shape root transformed-root)))
-
-            ([ignore-tree shape transformed-shape root transformed-root]
-             (let [shape-id (dm/get-prop shape :id)
-
-                   ignore-tree
-                   (cond-> ignore-tree
-                     (and (some? root) (ctk/in-component-copy? shape))
-                     (assoc
-                      shape-id
-                      (check-delta shape root transformed-shape transformed-root)))
-
-                   set-child
-                   (fn [ignore-tree child]
-                     (get-ignore-tree ignore-tree child root transformed-root))]
-
-               (->> (:shapes shape)
-                    (map (d/getf objects))
-                    (reduce set-child ignore-tree)))))]
-
-    ;; we check twice because we want only to search parents of components but once the
-    ;; tree is traversed we only want to process the objects in components
-    (->> (keys modif-tree)
-         (map #(get objects %))
-         (reduce get-ignore-tree nil))))
+(defn- cached-transform
+  [transforms]
+  (let [cache (js/Map.)]
+    (fn [shape]
+      (let [id     (dm/get-prop shape :id)
+            cached (.get cache id)]
+        (if (and (some? cached) (identical? shape (aget cached 0)))
+          (aget cached 1)
+          (let [result (gsh/apply-transform shape (get transforms id))]
+            (.set cache id #js [shape result])
+            result))))))
 
 (defn calculate-ignore-tree-wasm
   "Retrieves a map with the flag `ignore-geometry?` given a tree of modifiers"
-  [transforms objects]
+  ([transforms objects]
+   (calculate-ignore-tree-wasm transforms objects (cached-transform transforms)))
+  ([transforms objects transform]
+   (let [order (into {} (map-indexed (fn [i id] [id i])) (keys transforms))
 
-  (letfn [(get-ignore-tree
-            ([ignore-tree shape]
-             (let [shape-id (dm/get-prop shape :id)
-                   transformed-shape (gsh/apply-transform shape (get transforms shape-id))
+         component-shape
+         (fn [shape parent parent-component]
+           (cond
+             (cfh/root? shape) nil
+             (ctk/instance-root? shape) shape
+             (and (ctk/instance-head? shape) (not (ctk/in-component-copy? parent))) shape
+             :else parent-component))
 
-                   root
-                   (if (:component-root shape)
-                     shape
-                     (ctn/get-component-shape objects shape {:allow-main? true}))
+         walk
+         (fn walk [ignore-tree shape component latest]
+           (let [index  (get order (dm/get-prop shape :id))
+                 latest (if (and (some? index) (or (nil? latest) (> index (nth latest 0))))
+                          (if (some? component)
+                            [index component (transform component)]
+                            latest)
+                          latest)
+                 ignore-tree
+                 (if (and (some? latest) (ctk/in-component-copy? shape))
+                   (let [[_ root transformed-root] latest]
+                     (assoc ignore-tree
+                            (dm/get-prop shape :id)
+                            (check-delta shape root (transform shape) transformed-root)))
+                   ignore-tree)]
+             (reduce (fn [ignore-tree child]
+                       (walk ignore-tree child (component-shape child shape component) latest))
+                     ignore-tree
+                     (map (d/getf objects) (:shapes shape)))))
 
-                   transformed-root
-                   (if (:component-root shape)
-                     transformed-shape
-                     (gsh/apply-transform root (get transforms (:id root))))]
+         under-transform (volatile! {})
 
-               (get-ignore-tree ignore-tree shape transformed-shape root transformed-root)))
-
-            ([ignore-tree shape root transformed-root]
-             (let [shape-id (dm/get-prop shape :id)
-                   transformed-shape (gsh/apply-transform shape (get transforms shape-id))]
-               (get-ignore-tree ignore-tree shape transformed-shape root transformed-root)))
-
-            ([ignore-tree shape transformed-shape root transformed-root]
-             (let [shape-id (dm/get-prop shape :id)
-
-                   ignore-tree
-                   (cond-> ignore-tree
-                     (and (some? root) (ctk/in-component-copy? shape))
-                     (assoc
-                      shape-id
-                      (check-delta shape root transformed-shape transformed-root)))
-
-                   set-child
-                   (fn [ignore-tree child]
-                     (get-ignore-tree ignore-tree child root transformed-root))]
-
-               (->> (:shapes shape)
-                    (map (d/getf objects))
-                    (reduce set-child ignore-tree)))))]
-
-    ;; we check twice because we want only to search parents of components but once the
-    ;; tree is traversed we only want to process the objects in components
-    (->> (keys transforms)
-         (map #(get objects %))
-         (reduce get-ignore-tree nil))))
+         under-transform?
+         (fn under-transform? [id]
+           (let [parent-id (dm/get-in objects [id :parent-id])]
+             (cond
+               (or (nil? parent-id) (= parent-id id)) false
+               (contains? order parent-id) true
+               :else
+               (let [cached (get @under-transform parent-id ::none)]
+                 (if (= cached ::none)
+                   (let [result (under-transform? parent-id)]
+                     (vswap! under-transform assoc parent-id result)
+                     result)
+                   cached)))))]
+     (->> (keys transforms)
+          (remove under-transform?)
+          (keep #(get objects %))
+          (reduce (fn [ignore-tree shape]
+                    (let [parent (get objects (:parent-id shape))]
+                      (walk ignore-tree
+                            shape
+                            (component-shape shape parent (ctn/get-component-shape objects parent {:allow-main? true}))
+                            nil)))
+                  nil)))))
 
 (defn assoc-position-data
   [shape position-data old-shape]
@@ -406,7 +386,17 @@
         target-flex-layout? (ctl/flex-layout? target-frame)
         target-grid-layout? (ctl/grid-layout? target-frame)
 
-        children-ids (concat (:shapes target-frame) selected)
+        ;; Shapes that change frame, as seen from the target frame
+        arriving-ids (->> selected
+                          (remove #(= target-frame-id (get-in objects [% :frame-id])))
+                          (filterv #(contains? objects %)))
+
+        arriving-objects
+        (-> objects
+            (update-in [target-frame-id :shapes] into arriving-ids)
+            (into (map (fn [id]
+                         [id (assoc (get objects id) :parent-id target-frame-id)]))
+                  arriving-ids))
 
         set-parent-ids
         (fn [modif-tree shapes target-frame-id]
@@ -431,10 +421,8 @@
                          (filterv #(contains? child-set %)))
                 children-ids (->> (dm/get-in objects [original-frame :shapes])
                                   (remove (set selected)))
-                h-sizing? (and (ctl/flex-layout? objects original-frame)
-                               (ctl/change-h-sizing? original-frame objects children-ids))
-                v-sizing? (and (ctl/flex-layout? objects original-frame)
-                               (ctl/change-v-sizing? original-frame objects children-ids))]
+                h-sizing? (ctl/change-h-sizing? original-frame objects children-ids)
+                v-sizing? (ctl/change-v-sizing? original-frame objects children-ids)]
             (cond-> modif-tree
               (not= original-frame target-frame-id)
               (-> (modifier-remove-from-parent objects shapes)
@@ -450,20 +438,24 @@
 
               ;; Add the object to the cell
               target-grid-layout?
-              (update-in [target-frame-id :modifiers] add-grid-children-modifiers target-frame-id shapes objects cell-data))))]
+              (update-in [target-frame-id :modifiers] add-grid-children-modifiers target-frame-id shapes objects cell-data))))
 
-    (as-> modif-tree $
-      (reduce update-frame-modifiers $ origin-frame-ids)
-      (cond-> $
-        ;; Set fix position to target frame (horizontal)
-        (and (ctl/flex-layout? objects target-frame-id)
-             (ctl/change-h-sizing? target-frame-id objects children-ids))
-        (update-in [target-frame-id :modifiers] ctm/change-property :layout-item-h-sizing :fix)
+        fix-arriving-sizing
+        (fn [modif-tree id]
+          (let [shape (get arriving-objects id)
+                fixed (ctl/fix-child-sizing arriving-objects {} shape)]
+            (reduce (fn [modif-tree attr]
+                      (cond-> modif-tree
+                        (not= (get shape attr) (get fixed attr))
+                        (update-in [id :modifiers] ctm/change-property attr (get fixed attr))))
+                    modif-tree
+                    [:layout-item-h-sizing :layout-item-v-sizing])))]
 
-        ;; Set fix position to target frame (vertical)
-        (and (ctl/flex-layout? objects target-frame-id)
-             (ctl/change-v-sizing? target-frame-id objects children-ids))
-        (update-in [target-frame-id :modifiers] ctm/change-property :layout-item-v-sizing :fix)))))
+    (cond-> (reduce update-frame-modifiers modif-tree origin-frame-ids)
+      ;; A hug target cannot give room to the fill shapes that arrive, so
+      ;; they are fixed and the target keeps hugging
+      (ctl/any-layout? target-frame)
+      (as-> $ (reduce fix-arriving-sizing $ arriving-ids)))))
 
 (defn modif->js
   [modif-tree objects]
@@ -706,8 +698,9 @@
 #_:clj-kondo/ignore
 (defn set-wasm-modifiers
   [modif-tree & {:keys [ignore-constraints ignore-snap-pixel snap-ignore-axis
-                        subtree-ids-by-id selection-rect-cache]
-                 :or {ignore-constraints false ignore-snap-pixel false snap-ignore-axis nil}
+                        subtree-ids-by-id selection-rect-cache interactive?]
+                 :or {ignore-constraints false ignore-snap-pixel false snap-ignore-axis nil
+                      interactive? true}
                  :as params}]
   (let [modif-tree (without-nil-ids modif-tree)]
     (ptk/reify ::set-wasm-modifiers
@@ -726,8 +719,10 @@
         ;; the renderer into fast + atlas-backdrop mode so the live
         ;; preview is cheap, tiles never appear sequentially and the main
         ;; thread is not blocked. The pair is closed in
-        ;; `clear-local-transform`.
-        (ensure-interactive-transform-start!)
+        ;; `clear-local-transform`. Previews outside a gesture pass
+        ;; `:interactive? false` to keep full quality rendering.
+        (when interactive?
+          (ensure-interactive-transform-start!))
         (let [snap-pixel?  (and (not ignore-snap-pixel) (contains? (:workspace-layout state) :snap-pixel-grid))
               translation? (every? #(ctm/only-move? (:modifiers %)) (vals modif-tree))]
 
@@ -758,7 +753,10 @@
                   root-modifiers
 
                   :else
-                  (let [propagated (wasm.api/propagate-modifiers geometry-entries snap-pixel? snap-ignore-axis)]
+                  (let [entries    (cond->> geometry-entries
+                                     translation?
+                                     (mapv (fn [[id data]] [id (assoc data :kind :parent)])))
+                        propagated (wasm.api/propagate-modifiers entries snap-pixel? snap-ignore-axis)]
                     (if (seq propagated) propagated root-modifiers)))]
             (when wasm-ready?
               (wasm.api/set-modifiers modifiers))
@@ -793,6 +791,102 @@
           (recur pending modif-tree))
         modif-tree))))
 
+(defn- rigid-bool-ids
+  "Ids of the booleans above `ids`, or among them, that `transforms` move
+  with the same matrix as each of their descendants, so their content is
+  their old content moved. A resize is left out: it doesn't scale the radii
+  of the shapes inside."
+  [objects transforms ids]
+  (into #{}
+        (comp (mapcat (partial cfh/get-parents-with-self objects))
+              (filter cfh/bool-shape?)
+              (map :id)
+              (distinct)
+              (filter #(and (some-> (get transforms %) gmt/move?)
+                            (ctm/rigid-bool? objects % transforms gmt/close?))))
+        ids))
+
+(defn- coerce-transforms
+  "Ensure every matrix in a transforms map is a `Matrix` after transit."
+  [transforms]
+  (reduce-kv (fn [acc id mtx]
+               (assoc acc id (gmt/coerce mtx)))
+             {}
+             transforms))
+
+(defn commit-wasm-transforms
+  "Commit WASM layout/geometry transforms into file data for `page-id`.
+
+  When `clear-local?` is true (current-page live path), also clears the
+  temporary workspace transform state and updates guides. Other-page
+  commits leave the live scene alone."
+  [objects transforms modif-tree
+   & {:keys [page-id undo-transation? translation? clear-local?]
+      :or {undo-transation? true clear-local? true}
+      :as params}]
+  (let [transforms      (coerce-transforms transforms)
+        translation?    (boolean translation?)
+        transform-shape (cached-transform transforms)
+        ;; Only decides which shapes get touched flags
+        ignore-tree     (when-not (:ignore-touched params)
+                          (calculate-ignore-tree-wasm transforms objects transform-shape))
+        modif-tree      (propagate-structure-modifiers modif-tree objects)
+        ids             (into (set (keys modif-tree)) xf:without-uuid-zero (keys transforms))
+        ;; Their content moves with them, so it needs no new calculation
+        moved-bool-ids  (rigid-bool-ids objects transforms ids)
+        options
+        (-> params
+            (dissoc :clear-local? :translation?)
+            (assoc :reg-objects? true)
+            (assoc :ignore-tree ignore-tree)
+            (assoc :translation? translation?)
+            (assoc :attrs ctm/transform-attrs)
+            ;; Transforms only change geometry, which can't break the
+            ;; references between components
+            (assoc :skip-validation? true)
+            (assoc :moved-bool-ids moved-bool-ids)
+            (cond-> (some? page-id)
+              (assoc :page-id page-id))
+            (cond-> translation?
+              (assoc :resize-ids
+                     (into []
+                           (remove (fn [id]
+                                     (let [parent-id (dm/get-in objects [id :parent-id])]
+                                       (and (contains? ids parent-id)
+                                            (= (get transforms id)
+                                               (get transforms parent-id))))))
+                           ids))))
+        update-shape
+        (fn [shape]
+          (-> shape
+              (transform-shape)
+              (ctm/apply-structure-modifiers
+               (dm/get-in modif-tree [(dm/get-prop shape :id) :modifiers]))))
+        undo-id (js/Symbol)
+        events
+        (cond-> []
+          clear-local?
+          (conj (clear-local-transform))
+
+          clear-local?
+          (conj (ptk/event ::dwg/move-frame-guides {:ids ids :transforms transforms}))
+
+          clear-local?
+          (conj (ptk/event ::dwcm/move-frame-comment-threads transforms))
+
+          ;; The booleans above the shapes are calculated again, with their
+          ;; children updated, when their parents are resized (`:reg-objects?`)
+          :always
+          (conj (dwsh/update-shapes ids update-shape options)))]
+    (rx/concat
+     (if undo-transation?
+       (rx/of (dwu/start-undo-transaction undo-id))
+       (rx/empty))
+     (rx/from events)
+     (if undo-transation?
+       (rx/of (dwu/commit-undo-transaction undo-id))
+       (rx/empty)))))
+
 #_:clj-kondo/ignore
 (defn apply-wasm-modifiers
   [modif-tree & {:keys [ignore-constraints ignore-snap-pixel snap-ignore-axis undo-transation?
@@ -813,7 +907,7 @@
           ;; propagating geometry, so propagate_modifiers sees the updated state.
           (doseq [[id {:keys [property value]}] (extract-property-changes modif-tree)]
             (when (= property :grow-type)
-              (wasm.api/use-shape id)
+              (wselect/use-shape id)
               (wasm.api/set-shape-grow-type value)))
 
           (let [objects (dsh/lookup-page-objects state)
@@ -864,67 +958,14 @@
                           geometry-entries))
 
                   :else
-                  (into {} (wasm.api/propagate-modifiers geometry-entries snap-pixel? snap-ignore-axis)))
+                  (into {} (wasm.api/propagate-modifiers geometry-entries snap-pixel? snap-ignore-axis)))]
 
-                ignore-tree
-                (calculate-ignore-tree-wasm transforms objects)
-
-                options
-                (-> params
-                    (assoc :reg-objects? true)
-                    (assoc :ignore-tree ignore-tree)
-                    (assoc :translation? translation?)
-                    ;; Attributes that can change in the transform. This
-                    ;; way we don't have to check all the attributes
-                    (assoc :attrs transform-attrs))
-
-                modif-tree
-                (propagate-structure-modifiers modif-tree (dsh/lookup-page-objects state))
-
-                ids
-                (into (set (keys modif-tree)) xf:without-uuid-zero (keys transforms))
-
-                update-shape
-                (fn [shape]
-                  (let [shape-id  (dm/get-prop shape :id)
-                        transform (get transforms shape-id)
-                        modifiers (dm/get-in modif-tree [shape-id :modifiers])]
-                    (-> shape
-                        (gsh/apply-transform transform)
-                        (ctm/apply-structure-modifiers modifiers))))
-
-                bool-ids
-                (into #{}
-                      (comp
-                       (mapcat (partial cfh/get-parents-with-self objects))
-                       (filter cfh/bool-shape?)
-                       (map :id))
-                      ids)
-
-                undo-id (js/Symbol)]
-
-            (rx/concat
-             (if undo-transation?
-               (rx/of (dwu/start-undo-transaction undo-id))
-               (rx/empty))
-             (rx/of
-              (clear-local-transform)
-              (ptk/event ::dwg/move-frame-guides {:ids ids :transforms transforms})
-              (ptk/event ::dwcm/move-frame-comment-threads transforms)
-              (dwsh/update-shapes ids update-shape options)
-
-              ;; The update to the bool path needs to be in a different operation because it
-              ;; needs to have the updated children info.
-              ;; `update-layout? false`: recalculating a bool path can never change
-              ;; `:hidden`, and the layout check would recompute the whole boolean
-              ;; path in WASM once per bool shape just to find that out.
-              (dwsh/update-shapes bool-ids path/update-bool-shape (assoc options
-                                                                         :with-objects? true
-                                                                         :update-layout? false)))
-
-             (if undo-transation?
-               (rx/of (dwu/commit-undo-transaction undo-id))
-               (rx/empty)))))))))
+            (commit-wasm-transforms
+             objects transforms modif-tree
+             (assoc params
+                    :page-id (:current-page-id state)
+                    :translation? translation?
+                    :clear-local? true))))))))
 
 (def ^:private
   xf-rotation-shape
@@ -932,34 +973,6 @@
    (remove #(get % :blocked false))
    (filter #(:rotation (get editable-attrs (:type %))))
    (map :id)))
-
-;; Rotation use different algorithm to calculate children
-;; modifiers (and do not use child constraints).
-(defn set-wasm-rotation-modifiers
-  ([angle shapes]
-   (set-wasm-rotation-modifiers angle shapes (-> shapes gsh/shapes->rect grc/rect->center)))
-
-  ([angle shapes center]
-   (ptk/reify ::set-wasm-rotation-modifiers
-     ptk/EffectEvent
-     (effect [_ state _]
-       (ensure-interactive-transform-start!)
-       (let [objects (dsh/lookup-page-objects state)
-             ids     (sequence xf-rotation-shape shapes)
-
-             get-modifier
-             (fn [shape]
-               (ctm/rotation-modifiers shape center angle))
-
-             modif-tree
-             (build-modif-tree ids objects get-modifier)
-
-             modifiers
-             (mapv (fn [[id {:keys [modifiers]}]]
-                     (d/vec2 id (ctm/modifiers->transform modifiers)))
-                   modif-tree)]
-
-         (wasm.api/set-modifiers modifiers))))))
 
 (defn set-rotation-modifiers
   ([angle shapes]
@@ -1010,31 +1023,50 @@
 
         (assoc state :workspace-modifiers modif-tree)))))
 
+(defn- pinned-frame-ids
+  "Ids of the current page's frames with guides or comment threads that
+  are in `ids` or inside one of them."
+  [state objects ids]
+  (let [page (dsh/lookup-page state)
+        ids  (set ids)]
+    (into []
+          (comp (keep :frame-id)
+                (distinct)
+                (filter (fn [frame-id]
+                          (some #(contains? ids %)
+                                (cfh/get-parent-ids-seq-with-self objects frame-id)))))
+          (concat (vals (:guides page))
+                  (vals (:comment-thread-positions page))))))
+
 (defn apply-modifiers*
   "A lower-level version of apply-modifiers, that expects receive ready
   to use objects, object-modifiers and text-modifiers."
   [objects object-modifiers text-modifiers options]
   (ptk/reify ::apply-modifiers*
     ptk/WatchEvent
-    (watch [_ _ _]
+    (watch [_ state _]
       (let [ids
             (into [] xf:without-uuid-zero (keys object-modifiers))
 
-            ids-with-children
-            (into ids
-                  (mapcat (partial cfh/get-children-ids objects))
-                  ids)
+            frame-ids
+            (pinned-frame-ids state objects ids)
 
+            ;; Only decides which shapes get touched flags
             ignore-tree
-            (calculate-ignore-tree object-modifiers objects)
+            (when-not (:ignore-touched options)
+              (calculate-ignore-tree object-modifiers objects))
 
             options
             (-> options
                 (assoc :reg-objects? true)
                 (assoc :ignore-tree ignore-tree)
+                (assoc :moved-bool-ids (ctm/moved-bool-ids objects object-modifiers))
                 ;; Attributes that can change in the transform. This
                 ;; way we don't have to check all the attributes
-                (assoc :attrs transform-attrs))
+                (assoc :attrs ctm/transform-attrs)
+                ;; Transforms only change geometry, which can't break the
+                ;; references between components
+                (assoc :skip-validation? true))
 
             update-shape
             (fn [shape]
@@ -1049,9 +1081,12 @@
                     (cond-> (d/not-empty? pos-data)
                       (assoc-position-data pos-data shape)))))]
 
-        (rx/of (ptk/event ::dwg/move-frame-guides {:ids ids-with-children :modifiers object-modifiers})
-               (ptk/event ::dwcm/move-frame-comment-threads ids-with-children)
-               (dwsh/update-shapes ids update-shape options))))))
+        (rx/concat
+         (if (seq frame-ids)
+           (rx/of (ptk/event ::dwg/move-frame-guides {:ids frame-ids :modifiers object-modifiers})
+                  (ptk/event ::dwcm/move-frame-comment-threads frame-ids))
+           (rx/empty))
+         (rx/of (dwsh/update-shapes ids update-shape options)))))))
 
 (defn apply-modifiers
   ([]
@@ -1091,21 +1126,101 @@
             (rx/of (dwu/commit-undo-transaction undo-id))
             (rx/empty))))))))
 
-;; Pure function to determine next grow-type for text layers
-(defn next-grow-type
-  [current-grow-type scalev]
-  (cond
-    (= current-grow-type :fixed)
-    :fixed
+(def ^:private other-page-layout-max-retries 2)
 
-    (and (not (mth/close? (:y scalev) 1.0))
-         (or (= current-grow-type :auto-width)
-             (= current-grow-type :auto-height)))
-    :fixed
+(declare layout-other-page)
 
-    (and (not (mth/close? (:x scalev) 1.0))
-         (= current-grow-type :auto-width))
-    :auto-height
+(defn- skip-layout
+  "Logs why other-page layout was skipped and completes with an empty stream
+  so reflow tasks can finish and persistence is not held open."
+  [page-id hint details]
+  (log/warn :hint hint
+            :page-id (str page-id)
+            :details details)
+  (rx/empty))
 
-    :else
-    current-grow-type))
+(defn- commit-other-page-layout
+  "Commits worker transforms when page objects are still those the worker
+  saw; otherwise retries the layout a bounded number of times."
+  [page-id objects transforms modif-tree attempt params]
+  (ptk/reify ::commit-other-page-layout
+    ptk/WatchEvent
+    (watch [_ state stream]
+      (if (identical? objects (dsh/lookup-page-objects state page-id))
+        (let [commit (commit-wasm-transforms
+                      objects transforms modif-tree
+                      (-> params
+                          (dissoc :attempt :ignore-snap-pixel)
+                          (assoc :page-id page-id
+                                 :translation? false
+                                 :clear-local? false)))]
+          (if (::dwsh/update-shapes-buffer state)
+            ;; The commit lands in the open shape-update buffer; keep saves
+            ;; gated until that buffer commits.
+            (wrf/with-pending :layout-worker (keys modif-tree)
+              (rx/concat commit (dwsh/wait-buffer-commit stream)))
+            commit))
+        (if (< attempt other-page-layout-max-retries)
+          ;; The outer :layout-worker task already finished when this commit
+          ;; event ran; keep persistence gated for the retry ask.
+          (wrf/with-pending :layout-worker (keys modif-tree)
+            (apply layout-other-page state page-id modif-tree
+                   (mapcat identity (assoc params :attempt (inc attempt)))))
+          (skip-layout page-id
+                       "other-page layout skipped: page changed during worker"
+                       {:code :stale-objects
+                        :attempt attempt}))))))
+
+(defn layout-other-page
+  "Stream of events that lay out `modif-tree` for `page-id` via the worker
+  WASM module and commit the transforms. WASM-only: no CLJS
+  `apply-modifiers` fallback.
+
+  Returned as a stream (not a nested event) so callers can wait for
+  completion before finishing reflow tasks. Skips on worker failure so
+  reflow tasks finish and persistence is not held open."
+  [state page-id modif-tree
+   & {:keys [ignore-snap-pixel attempt]
+      :or {ignore-snap-pixel false attempt 0}
+      :as params}]
+  (let [modif-tree        (without-nil-ids modif-tree)
+        objects           (dsh/lookup-page-objects state page-id)
+        geometry-entries  (parse-geometry-modifiers modif-tree)
+        structure-entries (parse-structure-modifiers modif-tree)
+        snap-pixel?       (and (not ignore-snap-pixel)
+                               (contains? (:workspace-layout state) :snap-pixel-grid))]
+    (if (nil? mw/instance)
+      (skip-layout page-id
+                   "other-page layout skipped: worker missing"
+                   {:code :worker-missing})
+      ;; Deferred so a throw while sending (e.g. encoding the page)
+      ;; reaches `rx/catch` instead of the caller's watch.
+      (->> (rx/defer #(mw/ask! {:cmd :layout/propagate-modifiers
+                                :objects objects
+                                :geometry-entries geometry-entries
+                                :structure-modifiers structure-entries
+                                :snap-pixel? snap-pixel?}))
+           (rx/mapcat (fn [result]
+                        (let [transforms (or (:transforms result) {})]
+                          (cond
+                            (:error result)
+                            (skip-layout page-id
+                                         "other-page worker layout failed"
+                                         {:error (:error result)
+                                          :data (:data result)})
+
+                            (seq transforms)
+                            (rx/of (commit-other-page-layout
+                                    page-id objects transforms modif-tree
+                                    attempt params))
+
+                            :else
+                            (skip-layout page-id
+                                         "other-page worker returned no transforms"
+                                         {:code :empty-transforms})))))
+           (rx/catch
+            (fn [cause]
+              (skip-layout page-id
+                           "other-page worker layout failed"
+                           {:cause cause
+                            :code :worker-error})))))))

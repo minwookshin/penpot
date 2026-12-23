@@ -42,6 +42,7 @@
    [app.common.test-helpers.shapes :as cths]
    [app.main.data.changes :as dch]
    [app.main.data.workspace.libraries :as dwl]
+   [app.main.data.workspace.pages :as dwpg]
    [app.main.data.workspace.shapes :as dwsh]
    [app.main.data.workspace.thumbnails :as dwth]
    [app.main.data.workspace.transforms :as dwt]
@@ -399,14 +400,15 @@
              (rx/map deref)
              (rx/filter #(= :local (:source %)))
              (rx/mapcat
-              (fn [{:keys [save-undo? undo-changes redo-changes undo-group tags stack-undo? selected-before]}]
+              (fn [{:keys [save-undo? undo-changes redo-changes undo-group tags stack-undo? selected-before translation?]}]
                 (if (and save-undo? (seq undo-changes))
                   (rx/of (dwu/append-undo
                           {:undo-changes undo-changes
                            :redo-changes redo-changes
                            :undo-group undo-group
                            :tags tags
-                           :selected-before selected-before}
+                           :selected-before selected-before
+                           :translation (boolean translation?)}
                           stack-undo?))
                   (rx/empty))))
              (rx/take-until stopper-s))))))
@@ -428,6 +430,15 @@
   []
   (set! st/state (:state original-store))
   (set! st/stream (:stream original-store)))
+
+(defn- stop-watcher
+  "Stop the propagation watcher of the last variant: the thumbnail updates
+  it leaves waiting would otherwise run after the test, without the no-op
+  thumbnails."
+  []
+  (let [{:keys [current-file-id current-page-id]} @st/state]
+    (when (and current-file-id current-page-id)
+      (st/emit! (dwpg/finalize-page current-file-id current-page-id)))))
 
 (defn- run-variant
   "Set up one variant on the global store and run its ops. `setup` returns a
@@ -474,7 +485,8 @@
        (let [variants (tm/enumerate operation)]
          (letfn [(run-next [vs]
                    (if (empty? vs)
-                     (inner-done)
+                     (do (stop-watcher)
+                         (inner-done))
                      (run-variant
                       setup
                       ;; a variant is a composed operation; flatten to its ordered leaf

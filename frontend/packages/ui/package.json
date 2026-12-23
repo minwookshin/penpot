@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "types": "./dist/index.d.ts",
   "type": "module",
-  "packageManager": "pnpm@12.5.1+sha512.e3f305bc784a2bc89f5ad3b6138889470fae8d2af5f36b61216ec91c2c3d64089775f9de38aac331044ea40f245cb0d5666392dfdf65824e1907ef6a2c62de5f",
+  "packageManager": "pnpm@12.30.1+sha512.d097715d3b7b03933428fe0674dbcebd8feba73d08a05d9e0280138846b4aefecf56d8bf809fca0cd7e7362f28e16cb5fdd5fcd9effd5b44269da9895d4ac7a9",
   "exports": {
     ".": {
       "import": "./dist/index.js"
@@ -16,33 +16,30 @@
       "import": "./dist/menu.js",
       "types": "./dist/menu.d.ts"
     },
-    "./style.css": "./dist/style.css"
+    "./style.css": "./dist/ui.css"
   },
   "scripts": {
     "watch": "vite build --watch",
-    "build": "vite build"
+    "build": "vite build",
+    "test": "vitest run --config vite.config.mts"
   },
   "devDependencies": {
-    "@babel/core": "^8.0.1",
+    "@babel/core": "^8.1.2",
     "@babel/preset-react": "^8.0.1",
-    "@storybook/react": "10.5.10",
-    "@storybook/react-vite": "10.5.10",
-    "@testing-library/dom": "10.4.1",
-    "@testing-library/react": "16.3.2",
-    "@types/react": "^19.2.18",
-    "@types/react-dom": "^19.2.5",
-    "@vitejs/plugin-react": "^6.1.0",
+    "@storybook/react": "10.6.7",
+    "@storybook/react-vite": "10.6.7",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
     "babel-plugin-react-compiler": "^1.0.0",
-    "eslint-plugin-import": "2.32.0",
-    "eslint-plugin-jsx-a11y": "6.10.2",
-    "eslint-plugin-react": "7.37.5",
-    "eslint-plugin-react-hooks": "7.1.1",
     "react-compiler-runtime": "^1.0.0",
-    "storybook": "10.5.10",
-    "vite-plugin-dts": "^5.0.3"
+    "storybook": "10.6.7",
+    "vite-plugin-dts": "^5.1.2"
   },
   "dependencies": {
-    "react-aria-components": "^1.20.0"
+    "react-aria-components": "^1.22.1"
   },
   "peerDependencies": {
     "react": ">=19.2",

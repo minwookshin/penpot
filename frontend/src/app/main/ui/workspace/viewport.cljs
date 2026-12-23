@@ -30,7 +30,6 @@
    [app.main.ui.workspace.shapes.path.editor :refer [path-editor*]]
    [app.main.ui.workspace.shapes.text.editor :as editor-v1]
    [app.main.ui.workspace.shapes.text.text-edition-outline :refer [text-edition-outline*]]
-   [app.main.ui.workspace.shapes.text.v2-editor :as editor-v2]
    [app.main.ui.workspace.shapes.text.viewport-texts-html :as stvh]
    [app.main.ui.workspace.top-toolbar :refer [top-toolbar*]]
    [app.main.ui.workspace.viewport-wasm :as viewport.wasm]
@@ -125,9 +124,21 @@
         objects-modified  (mf/with-memo [base-objects text-modifiers modifiers]
                             (apply-modifiers-to-selected selected base-objects text-modifiers modifiers))
 
-        selected-shapes   (->> selected
-                               (into [] (keep (d/getf objects-modified)))
-                               (not-empty))
+        selected-shapes   (mf/with-memo [selected objects-modified]
+                            (->> selected
+                                 (into [] (keep (d/getf objects-modified)))
+                                 (not-empty)))
+
+        ;; True when at least one selected shape can be alt-duplicated.
+        ;; Inner shapes of component copies are excluded by ctk/allow-duplicate?
+        can-alt-duplicate? (mf/with-memo [selected base-objects]
+                             (some #(ctk/allow-duplicate? base-objects %)
+                                   (map (d/getf base-objects) selected)))
+
+        selected-shapes'  (ui-hooks/use-throttle 100 selected-shapes)
+        badge-shapes      (if (= transform :resize)
+                            selected-shapes'
+                            selected-shapes)
 
         ;; STATE
         alt?               (mf/use-state false)
@@ -148,10 +159,9 @@
         [viewport-ref on-viewport-ref]
         (create-viewport-ref)
 
-        canvas-ref        (mf/use-ref nil)
-
         ;; STATE REFS
         disable-paste-ref (mf/use-ref false)
+        pointer-down-pos-ref (mf/use-ref nil)
         in-viewport-ref   (mf/use-ref false)
 
         ;; STREAMS
@@ -200,7 +210,7 @@
 
         mode-inspect?     (= options-mode :inspect)
 
-        on-click          (actions/on-click hover selected edition path-drawing? drawing-tool space? selrect z?)
+        on-click          (actions/on-click hover selected edition path-drawing? drawing-tool space? selrect z? pointer-down-pos-ref)
         on-context-menu   (actions/on-context-menu hover hover-ids read-only?)
         on-double-click   (actions/on-double-click hover hover-ids selected hover-top-frame-id path-drawing? base-objects edition drawing-tool z? read-only?)
 
@@ -212,6 +222,7 @@
         on-pointer-down   (actions/on-pointer-down @hover selected edition drawing-tool text-editing? path-editing? grid-editing?
                                                    path-drawing? create-comment? space? panning z? read-only?)
 
+        on-pointer-down-capture (actions/on-pointer-down-capture pointer-down-pos-ref)
         on-pointer-up     (actions/on-pointer-up disable-paste-ref)
 
         on-pointer-enter  (actions/on-pointer-enter in-viewport-ref)
@@ -317,7 +328,7 @@
 
     (hooks/setup-dom-events zoom disable-paste-ref in-viewport-ref read-only? drawing-tool path-drawing?)
     (hooks/setup-viewport-size vport viewport-ref)
-    (hooks/setup-cursor cursor alt? mod? space? panning drawing-tool path-drawing? path-editing? (get path-bar-state :drag-cursor) z? read-only?)
+    (hooks/setup-cursor cursor alt? mod? space? panning drawing-tool path-drawing? path-editing? (get path-bar-state :drag-cursor) z? read-only? can-alt-duplicate?)
     (hooks/setup-keyboard alt? mod? space? z? shift?)
     (hooks/setup-hover-shapes page-id move-stream base-objects selected mod? hover measure-hover
                               hover-ids hover-top-frame-id @hover-disabled? focus zoom show-measures? read-only? transform)
@@ -441,6 +452,7 @@
        :on-drag-end      on-drag-end
        :on-drop          on-drop
        :on-pointer-down  on-pointer-down
+       :on-pointer-down-capture on-pointer-down-capture
        :on-pointer-enter on-pointer-enter
        :on-pointer-leave on-pointer-leave
        :on-pointer-move  on-pointer-move
@@ -456,12 +468,8 @@
 
       [:g {:style {:pointer-events (if disable-events? "none" "auto")}}
        (when show-text-editor?
-         (if (features/active-feature? @st/state "text-editor/v2")
-           [:& editor-v2/text-editor {:shape editing-shape
-                                      :canvas-ref canvas-ref
-                                      :modifiers modifiers}]
-           [:& editor-v1/text-editor-svg {:shape editing-shape
-                                          :modifiers modifiers}]))
+         [:& editor-v1/text-editor-svg {:shape editing-shape
+                                        :modifiers modifiers}])
 
        (when show-frame-outline?
          (let [outlined-frame-id
@@ -511,21 +519,24 @@
            :modifiers modifiers}])
 
        (when (and (seq selected-shapes)
-                  (not transform)
+                  (or (not transform) (contains? #{:resize :move} transform))
                   (not text-editing?)
                   (not edition)
                   (not read-only?)
                   (not mode-inspect?))
          [:> msr/selection-size-badge*
-          {:shapes selected-shapes
-           :zoom zoom}])
+          {:shapes badge-shapes
+           :zoom zoom
+           :vbox vbox}])
 
        (when show-measures?
          [:> msr/measurement*
           {:bounds vbox
            :selected-shapes selected-shapes
            :frame selected-frame
-           :hover-shape @measure-hover
+           ;; The current shape: a rollback may have removed or changed it
+           ;; since the pointer last moved
+           :hover-shape (some->> @measure-hover :id (get base-objects))
            :zoom zoom}])
 
        ;; Show distances during movement with ALT
@@ -579,6 +590,7 @@
 
        [:> widgets/frame-titles*
         {:objects base-objects
+         :base-objects base-objects
          :selected selected
          :zoom zoom
          :is-show-artboard-names show-artboard-names?
@@ -624,6 +636,7 @@
            :page-id page-id
            :selected selected
            :objects objects-modified
+           :base-objects base-objects
            :focus focus}])
 
        (when show-snap-distance?

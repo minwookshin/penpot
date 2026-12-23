@@ -25,7 +25,7 @@
 ;; :layout-justify-content  ;; :start :center :end :space-between :space-around :space-evenly
 ;; :layout-wrap-type        ;; :wrap, :nowrap
 ;; :layout-padding-type     ;; :simple, :multiple
-;; :layout-padding          ;; {:p1 num :p2 num :p3 num :p4 num} number could be negative
+;; :layout-padding          ;; {:p1 num :p2 num :p3 num :p4 num}
 
 ;; layout-grid-rows         ;; vector of grid-track
 ;; layout-grid-columns      ;; vector of grid-track
@@ -103,7 +103,7 @@
 (def ^:private schema:grid-track
   [:map {:title "GridTrack"}
    [:type [::sm/one-of grid-track-types]]
-   [:value {:optional true} [:maybe ::sm/safe-number]]])
+   [:value {:optional true} [:maybe ::sm/non-negative-safe-number]]])
 
 (def schema:layout-attrs
   [:map {:title "LayoutAttrs"}
@@ -111,17 +111,17 @@
    [:layout-flex-dir {:optional true} [::sm/one-of flex-direction-types]]
    [:layout-gap {:optional true}
     [:map
-     [:row-gap {:optional true} ::sm/safe-number]
-     [:column-gap {:optional true} ::sm/safe-number]]]
+     [:row-gap {:optional true} ::sm/non-negative-safe-number]
+     [:column-gap {:optional true} ::sm/non-negative-safe-number]]]
    [:layout-gap-type {:optional true} [::sm/one-of gap-types]]
    [:layout-wrap-type {:optional true} [::sm/one-of wrap-types]]
    [:layout-padding-type {:optional true} [::sm/one-of padding-type]]
    [:layout-padding {:optional true}
     [:map
-     [:p1 ::sm/safe-number]
-     [:p2 ::sm/safe-number]
-     [:p3 ::sm/safe-number]
-     [:p4 ::sm/safe-number]]]
+     [:p1 ::sm/non-negative-safe-number]
+     [:p2 ::sm/non-negative-safe-number]
+     [:p3 ::sm/non-negative-safe-number]
+     [:p4 ::sm/non-negative-safe-number]]]
    [:layout-justify-content {:optional true} [::sm/one-of justify-content-types]]
    [:layout-justify-items {:optional true} [::sm/one-of justify-items-types]]
    [:layout-align-content {:optional true} [::sm/one-of align-content-types]]
@@ -163,10 +163,10 @@
      [:m2 {:optional true} ::sm/safe-number]
      [:m3 {:optional true} ::sm/safe-number]
      [:m4 {:optional true} ::sm/safe-number]]]
-   [:layout-item-max-h {:optional true} ::sm/safe-number]
-   [:layout-item-min-h {:optional true} ::sm/safe-number]
-   [:layout-item-max-w {:optional true} ::sm/safe-number]
-   [:layout-item-min-w {:optional true} ::sm/safe-number]
+   [:layout-item-max-h {:optional true} ::sm/non-negative-safe-number]
+   [:layout-item-min-h {:optional true} ::sm/non-negative-safe-number]
+   [:layout-item-max-w {:optional true} ::sm/non-negative-safe-number]
+   [:layout-item-min-w {:optional true} ::sm/non-negative-safe-number]
    [:layout-item-h-sizing {:optional true} [::sm/one-of item-h-sizing-types]]
    [:layout-item-v-sizing {:optional true} [::sm/one-of item-v-sizing-types]]
    [:layout-item-align-self {:optional true} [::sm/one-of item-align-self-types]]
@@ -249,6 +249,11 @@
 
 (defn any-layout-descent? [objects shape]
   (let [frame-id (:frame-id shape)
+        frame (get objects frame-id)]
+    (any-layout? frame)))
+
+(defn any-layout-descent-id? [objects id]
+  (let [frame-id (dm/get-in objects [id :frame-id])
         frame (get objects frame-id)]
     (any-layout? frame)))
 
@@ -568,25 +573,33 @@
 
 (defn change-h-sizing?
   [frame-id objects children-ids]
-  (and (flex-layout? objects frame-id)
-       (auto-width? objects frame-id)
-       (or (and (col? objects frame-id)
-                (->> children-ids
-                     (remove (partial position-absolute? objects))
-                     (every? (partial fill-width? objects))))
-           (and (row? objects frame-id)
-                (->> children-ids
-                     (remove (partial position-absolute? objects))
-                     (some (partial fill-width? objects)))))))
+  (let [grid?        (grid-layout? objects frame-id)
+        flex?        (flex-layout? objects frame-id)
+        children-ids (remove (partial position-absolute? objects) children-ids)]
+    (and (or grid? flex?)
+         (auto-width? objects frame-id)
+         (or (and grid?
+                  (some (partial fill-width? objects) children-ids))
+             (and flex?
+                  (or (and (col? objects frame-id)
+                           (every? (partial fill-width? objects) children-ids))
+                      (and (row? objects frame-id)
+                           (some (partial fill-width? objects) children-ids))))))))
 
 (defn change-v-sizing?
   [frame-id objects children-ids]
-  (and (flex-layout? objects frame-id)
-       (auto-height? objects frame-id)
-       (or (and (col? objects frame-id)
-                (some (partial fill-height? objects) children-ids))
-           (and (row? objects frame-id)
-                (every? (partial fill-height? objects) children-ids)))))
+  (let [grid?        (grid-layout? objects frame-id)
+        flex?        (flex-layout? objects frame-id)
+        children-ids (remove (partial position-absolute? objects) children-ids)]
+    (and (or grid? flex?)
+         (auto-height? objects frame-id)
+         (or (and grid?
+                  (some (partial fill-height? objects) children-ids))
+             (and flex?
+                  (or (and (col? objects frame-id)
+                           (some (partial fill-height? objects) children-ids))
+                      (and (row? objects frame-id)
+                           (every? (partial fill-height? objects) children-ids))))))))
 
 (defn remove-layout-container-data
   [shape]
@@ -1760,3 +1773,98 @@
     (assoc :layout-item-h-sizing :fix)
     (= (:layout-item-v-sizing shape) :fill)
     (assoc :layout-item-v-sizing :fix)))
+
+(defn fix-child-sizing
+  "Fixes the fill sizing of `shape` that a hug parent (merged with
+  `parent-changes`) would collapse."
+  [objects parent-changes shape]
+
+  (let [parent (-> (cfh/get-parent objects (:id shape))
+                   (d/deep-merge parent-changes))
+
+        auto-width? (auto-width? parent)
+        auto-height? (auto-height? parent)
+        grid? (grid-layout? parent)
+        col? (and (not grid?) (col? parent))
+        row? (and (not grid?) (row? parent))
+
+        all-children (->> parent
+                          :shapes
+                          (map (d/getf objects))
+                          (remove position-absolute?))]
+
+    (cond-> shape
+      ;; A hug grid cannot give room to fill children on that axis
+      (and grid? auto-width? (fill-width? shape))
+      (assoc :layout-item-h-sizing :fix)
+
+      (and grid? auto-height? (fill-height? shape))
+      (assoc :layout-item-v-sizing :fix)
+
+      ;; If the parent is hug width and the direction column
+      ;; change to fixed when ALL children are fill
+      (and col? auto-width? (every? fill-width? all-children))
+      (assoc :layout-item-h-sizing :fix)
+
+      ;; If the parent is hug height and the direction is column
+      ;; change to fixed when ANY children is fill
+      (and col? auto-height? (fill-height? shape))
+      (assoc :layout-item-v-sizing :fix)
+
+      ;; If the parent is hug width and the direction row
+      ;; change to fixed when ANY children is fill
+      (and row? auto-width? (fill-width? shape))
+      (assoc :layout-item-h-sizing :fix)
+
+      ;; If the parent is hug height and the direction row
+      ;; change to fixed when ALL children are fill
+      (and row? auto-height? (every? fill-height? all-children))
+      (assoc :layout-item-v-sizing :fix))))
+
+(defn fix-parent-sizing
+  "Fixes the hug sizing of the layout `parent` that its children in
+  `ids-set`, merged with `changes`, would contradict."
+  [parent objects ids-set changes]
+  (let [auto-width?  (auto-width? parent)
+        auto-height? (auto-height? parent)
+        grid?        (grid-layout? parent)
+        col?         (and (not grid?) (col? parent))
+        row?         (and (not grid?) (row? parent))
+
+        all-children
+        (->> parent :shapes
+             (map (d/getf objects))
+             (map (fn [shape]
+                    (if (contains? ids-set (:id shape))
+                      (d/deep-merge shape changes)
+                      shape)))
+             (remove position-absolute?))]
+
+    (cond-> parent
+      ;; Grid layout and parent is hug if any children is fill on that axis
+      ;; change parent to fixed
+      (and grid? auto-width? (some fill-width? all-children))
+      (assoc :layout-item-h-sizing :fix)
+
+      (and grid? auto-height? (some fill-height? all-children))
+      (assoc :layout-item-v-sizing :fix)
+
+      ;; Col layout and parent is hug-width if all children are fill-width
+      ;; change parent to fixed
+      (and col? auto-width? (every? fill-width? all-children))
+      (assoc :layout-item-h-sizing :fix)
+
+      ;; Col layout and parent is hug-height if any children is fill-height
+      ;; change parent to fixed
+      (and col? auto-height? (some fill-height? all-children))
+      (assoc :layout-item-v-sizing :fix)
+
+      ;; Row layout and parent is hug-width if any children is fill-width
+      ;; change parent to fixed
+      (and row? auto-width? (some fill-width? all-children))
+      (assoc :layout-item-h-sizing :fix)
+
+      ;; Row layout and parent is hug-height if all children are fill-height
+      ;; change parent to fixed
+      (and row? auto-height? (every? fill-height? all-children))
+      (assoc :layout-item-v-sizing :fix))))

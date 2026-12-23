@@ -42,20 +42,44 @@
    :border-width :stroke-width
    :border-color :stroke-color})
 
-(defn- get-applied-tokens-in-shape
-  [shape-tokens property]
-  (let [border-prop (get shape-prop->stroke-prop property)]
-    (if border-prop
-      (get shape-tokens border-prop)
-      (get shape-tokens property))))
+(def ^:private per-side-prop->token-attr
+  {:border-block-start-width  :stroke-width-top
+   :border-inline-end-width   :stroke-width-right
+   :border-block-end-width    :stroke-width-bottom
+   :border-inline-start-width :stroke-width-left})
+
+(defn- all-sides-token-name
+  "Token applied to the four stroke width sides when they all share it."
+  [applied-tokens]
+  (let [sides (map #(get applied-tokens %)
+                   [:stroke-width-top :stroke-width-right
+                    :stroke-width-bottom :stroke-width-left])]
+    (when (and (every? some? sides) (apply = sides))
+      (first sides))))
+
+(defn stroke-property-token-name
+  "Name of the token applied to the stroke `property`, read from the shape
+  `applied-tokens`. Stroke width tokens are stored per side, so a per-side
+  property reads its side and `:border-width` reads the token shared by
+  every side. Files not migrated yet keep it in the old `:stroke-width`."
+  [applied-tokens property]
+  (cond
+    (contains? per-side-prop->token-attr property)
+    (get applied-tokens (get per-side-prop->token-attr property))
+
+    (= :border-width property)
+    (or (all-sides-token-name applied-tokens)
+        (get applied-tokens :stroke-width))
+
+    :else
+    (let [border-prop (get shape-prop->stroke-prop property)]
+      (get applied-tokens (or border-prop property)))))
 
 (defn- get-resolved-token
   "Get the resolved token for a specific property in a shape."
   [property shape resolved-tokens]
-  (let [shape-tokens (:applied-tokens shape)
-        applied-tokens-in-shape (get-applied-tokens-in-shape shape-tokens property)
-        token (get resolved-tokens applied-tokens-in-shape)]
-    token))
+  (let [token-name (stroke-property-token-name (:applied-tokens shape) property)]
+    (get resolved-tokens token-name)))
 
 ;; Current token implementation on strokes only supports one token per shape and has to be the first stroke
 ;; This must be improved in the future
@@ -69,24 +93,24 @@
   (and (= (:resolved-value resolved-token) (:color stroke-type))
        (is-first-element? idx)))
 
-(defn- generate-stroke-shorthand
+(defn generate-stroke-shorthand
+  "The CSS of the strokes of `shapes` when there is only one shape."
   [shapes color-space]
   (when (= (count shapes) 1)
     (let [shape (first shapes)]
       (reduce
        (fn [acc stroke]
-         (let [stroke-type (ctc/stroke->color stroke)
+         (let [stroke-type (-> (ctc/stroke->color stroke)
+                               (assoc :size (uc/get-gradient-size shape)))
                stroke-width (:stroke-width stroke)
                stroke-style (:stroke-style stroke)
                color-value (:color stroke-type)
                formatted-color-value (uc/color->format->background stroke-type (keyword color-space))
                color-gradient (:gradient stroke-type)
-               gradient-data  {:type (get-in stroke-type [:gradient :type])
-                               :stops (get-in stroke-type [:gradient :stops])}
                color-image (:image stroke-type)
                value (cond
                        color-value (dm/str "border: " stroke-width "px " (d/name stroke-style) " " formatted-color-value ";")
-                       color-gradient (dm/str "border-image: " (uc/gradient->css gradient-data) " 100 / " stroke-width "px;")
+                       color-gradient (dm/str "border-image: " (uc/gradient->css color-gradient (:size stroke-type)) " 100 / " stroke-width "px;")
                        color-image (dm/str "border-image: url(" (cfg/resolve-file-media color-image) ") 100 / " stroke-width "px;")
                        :else "")
                value (if-let [[top right bottom left] (cssv/stroke-per-side-widths stroke)]
@@ -127,6 +151,7 @@
                 [:> color-properties-row* {:key (str idx property)
                                            :term property-name
                                            :color stroke-type
+                                           :gradient-size (uc/get-gradient-size shape)
                                            :token (when has-color-token resolved-token)
                                            :format color-space
                                            :copiable true}]

@@ -16,6 +16,7 @@
    [app.common.types.library :as ctl]
    [app.common.types.shape :as shp]
    [app.common.types.shape.shadow :as types.shadow]
+   [app.common.types.stroke :as cts]
    [app.common.types.text :as txt]
    [app.main.broadcast :as mbc]
    [app.main.data.helpers :as dsh]
@@ -329,81 +330,28 @@
                                                  (d/merge shape attrs)
                                                  shape))))))))
 
-(def ^:private stroke-style-attrs
-  [:stroke-style
-   :stroke-alignment
-   :stroke-width
-   :stroke-dash
-   :stroke-gap
-   :stroke-per-side
-   :stroke-width-top
-   :stroke-width-right
-   :stroke-width-bottom
-   :stroke-width-left
-   :stroke-cap-start
-   :stroke-cap-end
-   :hidden])
-
-;; FIXME: this function initializes an empty stroke, maybe we can move
-;; it to common.types
-(defn- build-stroke-style-attrs
-  [stroke]
-  (let [attrs (select-keys stroke stroke-style-attrs)]
-    (cond-> attrs
-      (not (contains? attrs :stroke-width))
-      (assoc :stroke-width 1)
-
-      (not (contains? attrs :stroke-style))
-      (assoc :stroke-style :solid)
-
-      (not (contains? attrs :stroke-alignment))
-      (assoc :stroke-alignment :inner)
-
-      :always
-      (d/without-nils))))
-
-(defn update-shape-stroke-color
-  "Given a shape, update color attributes on the stroke on the specified
-  `position`; if no stroke is found a new empty stroke is created."
-  [shape position color]
-  (update shape :strokes
-          (fn [strokes]
-            (let [stroke (if (nil? strokes)
-                           (build-stroke-style-attrs nil)
-                           (build-stroke-style-attrs (get strokes position)))
-                  stroke (cond-> (build-stroke-style-attrs stroke)
-                           (contains? color :color)
-                           (assoc :stroke-color (:color color))
-
-                           (contains? color :ref-id)
-                           (assoc :stroke-color-ref-id (:ref-id color))
-
-                           (contains? color :ref-file)
-                           (assoc :stroke-color-ref-file (:ref-file color))
-
-                           (contains? color :gradient)
-                           (assoc :stroke-color-gradient (:gradient color))
-
-                           (contains? color :opacity)
-                           (assoc :stroke-opacity (:opacity color))
-
-                           (contains? color :image)
-                           (assoc :stroke-image (:image color))
-
-                           :always
-                           (d/without-nils))]
-              (if (nil? strokes)
-                [stroke]
-                (assoc strokes position stroke))))))
-
 (defn change-stroke-color
   ([ids color index] (change-stroke-color ids color index nil))
   ([ids color index options]
    (ptk/reify ::change-stroke-color
      ptk/WatchEvent
      (watch [_ _ _]
-       (rx/of (let [options (assoc options :changed-sub-attr [:stroke-color])]
-                (dwsh/update-shapes ids #(update-shape-stroke-color % index color) options)))))))
+       (rx/of (let [options (assoc options
+                                   :changed-sub-attr [:stroke-color]
+                                   :changed-item-index index)]
+                (dwsh/update-shapes ids #(cts/update-shape-stroke-color % index color) options)))))))
+
+(defn update-shape-stroke-attrs
+  "Update the style attributes of the stroke on the specified `position`.
+  When the shape has no stroke there, a default one is created: a stroke
+  built from style attributes alone would have no color, which is not a
+  valid stroke."
+  [shape position attrs]
+  (let [stroke (or (get-in shape [:strokes position]) cts/default-stroke)]
+    (-> shape
+        (update :strokes #(or % []))
+        (assoc-in [:strokes position]
+                  (merge stroke (cts/build-stroke-style-attrs stroke) attrs)))))
 
 (defn change-stroke-attrs
   ([ids attrs index] (change-stroke-attrs ids attrs index nil))
@@ -412,20 +360,61 @@
      ptk/WatchEvent
      (watch [_ _ _]
        (let [changed-sub-attr (keys attrs)
-             options (assoc options :changed-sub-attr changed-sub-attr)]
+             options          (assoc options
+                                     :changed-sub-attr changed-sub-attr
+                                     :changed-item-index index)]
          (rx/of (dwsh/update-shapes
                  ids
-                 (fn [shape]
-                   (let [stroke      (get-in shape [:strokes index])
-                         style-attrs (build-stroke-style-attrs stroke)
-                         attrs       (merge stroke style-attrs attrs)]
-                     (cond-> shape
-                       (not (contains? shape :strokes))
-                       (assoc :strokes [])
-
-                       :always
-                       (assoc-in [:strokes index] attrs))))
+                 #(update-shape-stroke-attrs % index attrs)
                  options)))))))
+
+;; --- Stroke side width
+
+(defn change-stroke-side-width
+  "Change the width of one side on the stroke at `index` of each shape. All
+  four per-side keys are materialized so consumers never fall back to
+  `:stroke-width`: the edited side takes `value`, the others keep their
+  current width (0 when the shape has no stroke). `:stroke-width` mirrors the
+  top side for legacy readers. Only the edited key (+ `:stroke-width` when
+  top) is reported as changed, so a token on an untouched side is not
+  unapplied."
+  ([ids attr value index] (change-stroke-side-width ids attr value index nil))
+  ([ids attr value index options]
+   (when (number? value)
+     (ptk/reify ::change-stroke-side-width
+       ptk/WatchEvent
+       (watch [_ _ _]
+         (let [changed-sub-attr (if (= attr :stroke-width-top)
+                                  [attr :stroke-width]
+                                  [attr])
+               options          (assoc options
+                                       :changed-sub-attr changed-sub-attr
+                                       :changed-item-index index)]
+           (rx/of (dwsh/update-shapes
+                   ids
+                   (fn [shape]
+                     (let [current (get-in shape [:strokes index])
+                           stroke  (cts/materialize-stroke-side-widths
+                                    current #{attr} value)]
+                       (cond-> shape
+                         (not (contains? shape :strokes))
+                         (assoc :strokes [])
+
+                         :always
+                         (assoc-in [:strokes index] stroke))))
+                   options))))))))
+
+;; --- Per-side controls expansion
+
+(defn toggle-stroke-per-side
+  "Toggles per-side controls for stroke `index` on shapes `ids` in UI state."
+  [ids index]
+  (ptk/reify ::toggle-stroke-per-side
+    ptk/UpdateEvent
+    (update [_ state]
+      (update-in state [:workspace-local :stroke-per-side [ids index]] not))))
+
+;; --- Shadows
 
 (defn change-shadow
   [ids attrs index]
@@ -504,7 +493,8 @@
                 (update shape :strokes remove-fill-by-index position))]
         (rx/of (dwsh/update-shapes ids
                                    remove-stroke
-                                   {:attrs [:strokes]}))))))
+                                   {:attrs [:strokes]
+                                    :changed-item-index position}))))))
 
 (defn remove-all-strokes
   [ids]
@@ -586,7 +576,8 @@
     :fill-opacity (:opacity color)
     :fill-color-ref-id (:ref-id color)
     :fill-color-ref-file (:ref-file color)
-    :fill-color-gradient (:gradient color)}))
+    :fill-color-gradient (:gradient color)
+    :fill-image (:image color)}))
 
 (defn- change-text-color
   [old-color new-color index node]
@@ -630,18 +621,23 @@
   (ptk/reify ::change-color-in-selected
     ptk/WatchEvent
     (watch [_ _ _]
-      (let [undo-id (js/Symbol)]
+      (let [undo-id                         (js/Symbol)
+            {text-ops true style-ops false} (group-by #(= :content (:prop %)) operations)
+            style-groups                    (group-by (juxt :prop :index) style-ops)]
         (rx/concat
          (rx/of (dwu/start-undo-transaction undo-id))
-         (->> (rx/from operations)
-              (rx/map (fn [{:keys [shape-id index] :as operation}]
-                        (case (:prop operation)
-                          :fill    (change-fill [shape-id] new-color index)
-                          :stroke  (change-stroke-color [shape-id] new-color index)
-                          :shadow  (change-shadow [shape-id] new-color index)
-                          :content (dwt/update-text-with-function
-                                    shape-id
-                                    (partial change-text-color old-color new-color index))))))
+         (->> (rx/from style-groups)
+              (rx/map (fn [[[prop index] operations]]
+                        (let [ids (mapv :shape-id operations)]
+                          (case prop
+                            :fill   (change-fill ids new-color index)
+                            :stroke (change-stroke-color ids new-color index)
+                            :shadow (change-shadow ids new-color index))))))
+         (->> (rx/from text-ops)
+              (rx/map (fn [{:keys [shape-id index]}]
+                        (dwt/update-text-with-function
+                         shape-id
+                         (partial change-text-color old-color new-color index)))))
          (rx/of (dwu/commit-undo-transaction undo-id)))))))
 
 (defn apply-color-from-palette
@@ -772,13 +768,19 @@
       (assoc :opacity alpha)
       (d/without-nils)))
 
+(defn merge-color-components
+  [color changes]
+  (cond-> (merge color changes)
+    (and (:hex changes) (not (:hsl changes)))
+    (dissoc :hsl)))
+
 (defn clear-color-components
   [data]
-  (dissoc data :hex :alpha :r :g :b :h :s :v :image))
+  (dissoc data :hex :alpha :r :g :b :h :s :v :hsl :image))
 
 (defn clear-image-components
   [data]
-  (dissoc data :hex :alpha :r :g :b :h :s :v :color))
+  (dissoc data :hex :alpha :r :g :b :h :s :v :hsl :color))
 
 (defn- create-gradient
   [type]
@@ -816,7 +818,11 @@
     ptk/WatchEvent
     (watch [_ state _]
       (when-let [color (some-> state :colorpicker get-color-from-colorpicker-state)]
-        (on-change color)))))
+        ;; A gradient without stops or coordinates is not a valid color;
+        ;; applying it would send an invalid shape to the backend.
+        (when (or (nil? (:gradient color))
+                  (clr/valid-color? color))
+          (on-change color))))))
 
 (defn initialize-colorpicker
   [on-change tab]
@@ -870,7 +876,9 @@
                             new-gradient (-> gradient
                                              (dissoc :stops)
                                              (assoc :shape-id shape-id))]
-                        (if (and (= (:stops state) new-stops) (= (:gradient state) new-gradient))
+                        (if (and (= (mapv #(dissoc % :hsl) (:stops state))
+                                    new-stops)
+                                 (= (:gradient state) new-gradient))
                           state
                           (-> state
                               (assoc :opacity (:opacity data))
@@ -886,7 +894,11 @@
                             (assoc :current-color (split-color-components (dissoc data :gradient))))
                           (dissoc :editing-stop)
                           (dissoc :gradient)
-                          (dissoc :stops))))))))))
+                          (dissoc :stops)
+                          ;; The color is no longer a gradient (e.g. after an
+                          ;; undo), so leave the gradient tab too.
+                          (cond-> (contains? #{:linear-gradient :radial-gradient} (:type state))
+                            (assoc :type (if (:image data) :image :color))))))))))))
 
 (defn update-colorpicker-gradient-opacity
   [opacity]
@@ -1015,23 +1027,19 @@
      (update [_ state]
        (update state :colorpicker
                (fn [{:keys [editing-stop stops] :as state}]
-                 (if (> (count stops) 2)
-                   (let [delete-index (or index editing-stop 0)
-                         delete-stop  (get stops delete-index)
-                         stops (into [] (remove #(= delete-stop %)) stops)
+                 (let [editing-stop (or editing-stop 0)
+                       delete-index (or index editing-stop)]
+                   (if (and (> (count stops) 2)
+                            (integer? delete-index)
+                            (d/in-range? (count stops) delete-index))
+                     (let [stops        (d/remove-at-index stops delete-index)
+                           editing-stop (cond
+                                          (< editing-stop delete-index) editing-stop
+                                          (> editing-stop delete-index) (dec editing-stop)
+                                          :else (dec (count stops)))]
+                       (assoc state :editing-stop editing-stop :stops stops))
 
-                         editing-stop
-                         (cond
-                           (< editing-stop delete-index) editing-stop
-                           (> editing-stop delete-index) (dec editing-stop)
-                           (>= (count stops) editing-stop) (dec (count stops))
-                           :else editing-stop)]
-                     (-> state
-                         (assoc :editing-stop editing-stop)
-                         (assoc :stops stops)))
-
-                   ;; Cannot delete
-                   state)))))))
+                     state))))))))
 
 (defn update-colorpicker-color
   [changes add-recent?]
@@ -1042,7 +1050,7 @@
               (fn [state]
                 (let [type  (:type state)
                       state (-> state
-                                (update :current-color merge changes)
+                                (update :current-color merge-color-components changes)
                                 (update :current-color materialize-color-components)
                                 (update :current-color #(if (not= type :image) (dissoc % :image) %))
                                 ;; current color can be a library one
@@ -1050,9 +1058,8 @@
                                 (update :current-color dissoc :ref-id :ref-file))]
 
                   (if-let [stop (:editing-stop state)]
-                    (update-in state [:stops stop] (fn [data] (->> changes
-                                                                   (merge data)
-                                                                   (materialize-color-components))))
+                    (update-in state [:stops stop] (fn [data] (-> (merge-color-components data changes)
+                                                                  (materialize-color-components))))
 
                     (-> state
                         (dissoc :gradient :stops :editing-stop)
@@ -1295,6 +1302,43 @@
        :shape-id (:shape-id fill)
        :index (:index fill)})))
 
+(defn shape-colors
+  [shape file-id libraries]
+  (let [applied-tokens (:applied-tokens shape)
+        applied-fill   (get applied-tokens :fill)
+        applied-stroke (get applied-tokens :stroke-color)
+        fills          (:fills shape)
+        strokes        (:strokes shape)
+        shadows        (:shadow shape)
+        shape-id       (:id shape)
+
+        fills* (map-indexed
+                (fn [index fill]
+                  (cond-> (assoc fill :shape-id shape-id :index index)
+                    (and (zero? index) applied-fill)
+                    (assoc :has-token-applied true
+                           :token-name applied-fill)))
+                fills)
+
+        strokes* (map-indexed
+                  (fn [index stroke]
+                    (cond-> (assoc stroke :shape-id shape-id :index index)
+                      (and (zero? index) applied-stroke)
+                      (assoc :has-token-applied true
+                             :token-name applied-stroke)))
+                  strokes)
+
+        shadows* (map-indexed #(assoc %2 :shape-id shape-id :index %1) shadows)]
+    (if (= :text (:type shape))
+      (-> []
+          (into (keep #(stroke->color-att % file-id libraries)) strokes*)
+          (into (map #(shadow->color-attr % file-id libraries)) shadows*)
+          (into (extract-text-colors shape file-id libraries)))
+      (-> []
+          (into (keep #(fill->color-att % file-id libraries)) fills*)
+          (into (keep #(stroke->color-att % file-id libraries)) strokes*)
+          (into (map #(shadow->color-attr % file-id libraries)) shadows*)))))
+
 (defn extract-all-colors
   "Extracts color information from a list of shapes, including fills, strokes, and shadows.
      If a shape has applied tokens of type :fill or :stroke-color, the first fill or stroke
@@ -1310,41 +1354,4 @@
      Returns:
      A vector of color attribute maps with metadata for each shape."
   [shapes file-id libraries]
-  (reduce
-   (fn [result shape]
-     (let [applied-tokens (:applied-tokens shape)
-           applied-fill   (get applied-tokens :fill)
-           applied-stroke (get applied-tokens :stroke-color)
-           fills          (:fills shape)
-           strokes        (:strokes shape)
-           shadows        (:shadow shape)
-           shape-id       (:id shape)
-
-           fills* (map-indexed
-                   (fn [index fill]
-                     (cond-> (assoc fill :shape-id shape-id :index index)
-                       (and (zero? index) applied-fill)
-                       (assoc :has-token-applied true
-                              :token-name applied-fill)))
-                   fills)
-
-           strokes* (map-indexed
-                     (fn [index stroke]
-                       (cond-> (assoc stroke :shape-id shape-id :index index)
-                         (and (zero? index) applied-stroke)
-                         (assoc :has-token-applied true
-                                :token-name applied-stroke)))
-                     strokes)
-
-           shadows* (map-indexed #(assoc %2 :shape-id shape-id :index %1) shadows)]
-       (if (= :text (:type shape))
-         (-> result
-             (into (keep #(stroke->color-att % file-id libraries)) strokes*)
-             (into (map #(shadow->color-attr % file-id libraries)) shadows*)
-             (into (extract-text-colors shape file-id libraries)))
-         (-> result
-             (into (keep #(fill->color-att % file-id libraries)) fills*)
-             (into (keep #(stroke->color-att % file-id libraries)) strokes*)
-             (into (map #(shadow->color-attr % file-id libraries)) shadows*)))))
-   []
-   shapes))
+  (into [] (mapcat #(shape-colors % file-id libraries)) shapes))

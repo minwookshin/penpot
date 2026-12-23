@@ -13,7 +13,9 @@
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes.common :as gco]
+   [app.common.logging :as l]
    [app.common.math :as mth]
+   [app.common.schema :as sm]
    [app.common.types.modifiers :as ctm]
    [app.common.types.path :as path]))
 
@@ -185,56 +187,6 @@
                    (gco/transform-points matrix))]
     (grc/points->rect points)))
 
-(defn transform-points-matrix
-  [selrect [d1 d2 _ d4]]
-  ;; If the coordinates are very close to zero (but not zero) the rounding can mess with the
-  ;; transforms. So we round to zero the values
-  (let [x1  (mth/round-to-zero (dm/get-prop selrect :x1))
-        y1  (mth/round-to-zero (dm/get-prop selrect :y1))
-        x2  (mth/round-to-zero (dm/get-prop selrect :x2))
-        y2  (mth/round-to-zero (dm/get-prop selrect :y2))
-
-        det (+ (- (* (- y1 y2) x1)
-                  (* (- y1 y2) x2))
-               (* (- y1 y1) x1))]
-
-    (when-not (zero? det)
-      (let [ma0 (mth/round-to-zero (dm/get-prop d1 :x))
-            ma1 (mth/round-to-zero (dm/get-prop d2 :x))
-            ma2 (mth/round-to-zero (dm/get-prop d4 :x))
-            ma3 (mth/round-to-zero (dm/get-prop d1 :y))
-            ma4 (mth/round-to-zero (dm/get-prop d2 :y))
-            ma5 (mth/round-to-zero (dm/get-prop d4 :y))
-
-            mb0 (/ (- y1 y2) det)
-            mb1 (/ (- x1 x2) det)
-            mb2 (/ (- (* x2 y2) (* x1 y1)) det)
-            mb3 (/ (- y2 y1) det)
-            mb4 (/ (- x1 x1) det)
-            mb5 (/ (- (* x1 y1) (* x1 y2)) det)
-            mb6 (/ (- y1 y1) det)
-            mb7 (/ (- x2 x1) det)
-            mb8 (/ (- (* x1 y1) (* x2 y1)) det)]
-
-        (gmt/matrix (+ (* ma0 mb0)
-                       (* ma1 mb3)
-                       (* ma2 mb6))
-                    (+ (* ma3 mb0)
-                       (* ma4 mb3)
-                       (* ma5 mb6))
-                    (+ (* ma0 mb1)
-                       (* ma1 mb4)
-                       (* ma2 mb7))
-                    (+ (* ma3 mb1)
-                       (* ma4 mb4)
-                       (* ma5 mb7))
-                    (+ (* ma0 mb2)
-                       (* ma1 mb5)
-                       (* ma2 mb8))
-                    (+ (* ma3 mb2)
-                       (* ma4 mb5)
-                       (* ma5 mb8)))))))
-
 (defn calculate-selrect
   [points center]
 
@@ -257,20 +209,28 @@
     (grc/center->rect center width height)))
 
 (defn calculate-transform
-  [points center selrect]
-  (let [transform (transform-points-matrix selrect points)
-
-        ;; Calculate the transform by move the transformation to the center
-        transform
-        (when (some? transform)
-          (-> (gmt/translate-matrix-neg center)
-              (gmt/multiply! transform)
-              (gmt/multiply! (gmt/translate-matrix center))))]
-
-    ;; There is a rounding error when the matrix returned have float point values
-    ;; when the matrix is unit we return a "pure" matrix so we don't accumulate
-    ;; rounding problems
-    (when ^boolean (gmt/matrix? transform)
+  "The transform of a shape with `points` centered on `center` and the
+  `selrect` of `calculate-selrect`: the map, around the center of the
+  selrect, from the selrect to the points. It comes from the sides of the
+  points and the distance between both centers, which is not zero when a
+  side of the selrect is clamped to its minimum size. These are
+  differences of near values, so the transform keeps its precision however
+  far the shape is from the origin. Nil without a selrect, as
+  `calculate-selrect` gives for points that are not numbers."
+  [[p1 p2 _ p4] center selrect]
+  (when (some? selrect)
+    (let [width     (dm/get-prop selrect :width)
+          height    (dm/get-prop selrect :height)
+          transform (gmt/matrix (/ (- (dm/get-prop p2 :x) (dm/get-prop p1 :x)) width)
+                                (/ (- (dm/get-prop p2 :y) (dm/get-prop p1 :y)) width)
+                                (/ (- (dm/get-prop p4 :x) (dm/get-prop p1 :x)) height)
+                                (/ (- (dm/get-prop p4 :y) (dm/get-prop p1 :y)) height)
+                                (- (dm/get-prop center :x)
+                                   (+ (dm/get-prop selrect :x) (/ width 2)))
+                                (- (dm/get-prop center :y)
+                                   (+ (dm/get-prop selrect :y) (/ height 2))))]
+      ;; A unit matrix is returned as the "pure" one so that rounding
+      ;; errors do not accumulate
       (if ^boolean (gmt/unit? transform)
         gmt/base
         transform))))
@@ -284,10 +244,10 @@
 
 (defn- adjust-shape-flips
   "After some transformations the flip-x/flip-y flags can change we need
-  to check this before adjusting the selrect"
-  [shape points]
-  (let [points' (dm/get-prop shape :points)
-        p0'     (nth points' 0)
+  to check this before adjusting the selrect. `points'` are the points
+  before the transformation and `points` the points after it."
+  [shape points' points]
+  (let [p0'     (nth points' 0)
         p0      (nth points 0)
 
         ;; FIXME: unroll and remove point allocation here
@@ -339,18 +299,21 @@
   "Given a new set of points transformed, set up the rectangle so it keeps
   its properties. We adjust de x,y,width,height and create a custom transform"
   [shape transform-mtx]
-  (let [points    (-> (dm/get-prop shape :points)
-                      (gco/transform-points transform-mtx))
+  (let [base      (gco/get-points-with-area shape)
+        points    (gco/transform-points base transform-mtx)
 
-        shape     (adjust-shape-flips shape points)
+        shape     (adjust-shape-flips shape base points)
 
         center    (gco/points->center points)
         selrect   (calculate-selrect points center)
 
+        ;; Keep the previous pair when the new one is not a valid matrix:
+        ;; a shape squashed flat has no inverse, and one with values beyond
+        ;; the range the backend accepts is rejected.
         [transform inverse]
         (let [transform (calculate-transform points center selrect)
               inverse (when (some? transform) (gmt/inverse transform))]
-          (if (and (some? transform) (some? inverse))
+          (if (and (gmt/valid-matrix? transform) (gmt/valid-matrix? inverse))
             [transform inverse]
             [(:transform shape (gmt/matrix)) (:transform-inverse shape (gmt/matrix))]))
 
@@ -370,22 +333,88 @@
         (assoc :transform transform)
         (assoc :transform-inverse inverse)
         (assoc :selrect selrect)
-        (assoc :points points)
+        ;; A shape collapsed to no height or width keeps points with the
+        ;; area of its selrect, so a later layout still has both axes
+        (assoc :points (gco/get-points-with-area {:type type
+                                                  :points points
+                                                  :selrect selrect
+                                                  :transform transform}))
         (assoc :rotation rotation))))
+
+(defn- finite-matrix?
+  [m]
+  (and ^boolean (mth/finite? (dm/get-prop m :a))
+       ^boolean (mth/finite? (dm/get-prop m :b))
+       ^boolean (mth/finite? (dm/get-prop m :c))
+       ^boolean (mth/finite? (dm/get-prop m :d))
+       ^boolean (mth/finite? (dm/get-prop m :e))
+       ^boolean (mth/finite? (dm/get-prop m :f))))
+
+(defn- safe-number?
+  "Whether `v` is in the range the backend accepts for geometry."
+  [v]
+  (and ^boolean (mth/finite? v)
+       (<= sm/min-safe-int v sm/max-safe-int)))
+
+(defn- safe-point?
+  [p]
+  (and ^boolean (safe-number? (dm/get-prop p :x))
+       ^boolean (safe-number? (dm/get-prop p :y))))
+
+(defn- safe-geometry?
+  [shape]
+  (let [selrect (dm/get-prop shape :selrect)]
+    (and (some? selrect)
+         ^boolean (safe-number? (dm/get-prop selrect :x1))
+         ^boolean (safe-number? (dm/get-prop selrect :y1))
+         ^boolean (safe-number? (dm/get-prop selrect :x2))
+         ^boolean (safe-number? (dm/get-prop selrect :y2))
+         ^boolean (safe-number? (dm/get-prop selrect :width))
+         ^boolean (safe-number? (dm/get-prop selrect :height))
+         (every? safe-point? (dm/get-prop shape :points)))))
+
+(defn- normalize-points
+  "The shape with its points as Point instances, or nil when they cannot
+  be converted. Points stored as plain maps would transform to nil."
+  [shape]
+  (let [points (dm/get-prop shape :points)]
+    (cond
+      (every? gpt/point? points)
+      shape
+
+      (every? gpt/point-like? points)
+      (do
+        (l/wrn :hint "converting plain-map points"
+               :id (dm/get-prop shape :id))
+        (assoc shape :points (mapv gpt/point points)))
+
+      :else
+      nil)))
 
 (defn apply-transform
   "Given a new set of points transformed, set up the rectangle so it keeps
-  its properties. We adjust de x,y,width,height and create a custom transform"
+  its properties. We adjust de x,y,width,height and create a custom transform.
+
+  Points stored as plain maps are converted to Point instances first. The
+  shape is returned unchanged when the transform would leave it with
+  invalid geometry: a non-finite matrix, points that cannot be converted,
+  or a result without selrect or with values outside the range the
+  backend accepts."
   [shape transform-mtx]
-  (cond
-    (nil? transform-mtx)
+  (if (nil? transform-mtx)
     shape
-
-    ^boolean (gmt/move? transform-mtx)
-    (apply-transform-move shape transform-mtx)
-
-    :else
-    (apply-transform-generic shape transform-mtx)))
+    (let [source (when ^boolean (finite-matrix? transform-mtx)
+                   (normalize-points shape))
+          result (when (some? source)
+                   (if ^boolean (gmt/move? transform-mtx)
+                     (apply-transform-move source transform-mtx)
+                     (apply-transform-generic source transform-mtx)))]
+      (if ^boolean (safe-geometry? result)
+        result
+        (do
+          (l/wrn :hint "skipping transform that would invalidate shape geometry"
+                 :id (dm/get-prop shape :id))
+          shape)))))
 
 (defn- update-group-viewbox
   "Updates the viewbox for groups imported from SVG's"

@@ -38,12 +38,12 @@
 (def ^:dynamic *current* #{})
 (def ^:dynamic *new* nil)
 
-(def ^:dynamic *wrap-with-objects-map-fn* identity)
-(def ^:dynamic *wrap-with-pointer-map-fn* identity)
+(def binfile-compact-feature "binfile/compact-v1")
 
 ;; A set of supported features
 (def supported-features
-  #{"fdata/objects-map"
+  #{binfile-compact-feature
+    "fdata/objects-map"
     "fdata/pointer-map"
     "fdata/shape-data-type"
     "fdata/path-data"
@@ -53,12 +53,13 @@
     "plugins/runtime"
     "tokens/numeric-input"
     "design-tokens/v1"
-    "text-editor/v2-html-paste"
-    "text-editor/v2"
+    "text-editor/v2-html-paste" ; legacy
+    "text-editor/v2" ; legacy
     "text-editor-wasm/v1"
+    "text-editor-wasm/v1-html-paste"
     "render-wasm/v1"
-    "wasm-export/v1"
-    "variants/v1"})
+    "variants/v1"
+    "token-values/v1"})
 
 ;; A set of features enabled by default
 (def default-features
@@ -79,12 +80,12 @@
 (def frontend-only-features
   #{"styles/v2"
     "plugins/runtime"
-    "text-editor/v2-html-paste"
-    "text-editor/v2"
+    "text-editor/v2-html-paste" ; legacy
+    "text-editor/v2" ; legacy
     "text-editor-wasm/v1"
+    "text-editor-wasm/v1-html-paste"
     "tokens/numeric-input"
-    "render-wasm/v1"
-    "wasm-export/v1"})
+    "render-wasm/v1"})
 
 ;; Features that are mainly backend only or there are a proper
 ;; fallback when frontend reports no support for it
@@ -108,7 +109,8 @@
         "fdata/shape-data-type"
         "fdata/path-data"
         "tokens/numeric-input"
-        "variants/v1"}
+        "variants/v1"
+        "token-values/v1"}
       (into frontend-only-features)
       (into backend-only-features)))
 
@@ -130,12 +132,12 @@
     :feature-fdata-pointer-map "fdata/pointer-map"
     :feature-plugins "plugins/runtime"
     :feature-design-tokens "design-tokens/v1"
-    :feature-text-editor-v2 "text-editor/v2"
-    :feature-text-editor-v2-html-paste "text-editor/v2-html-paste"
     :feature-text-editor-wasm "text-editor-wasm/v1"
+    :feature-text-editor-wasm-html-paste "text-editor-wasm/v1-html-paste"
     :feature-render-wasm "render-wasm/v1"
     :feature-variants "variants/v1"
     :feature-token-input "tokens/numeric-input"
+    :feature-token-values "token-values/v1"
     nil))
 
 (defn migrate-legacy-features

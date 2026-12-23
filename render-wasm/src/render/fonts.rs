@@ -10,6 +10,13 @@ pub static DEFAULT_EMOJI_FONT: &str = "noto-color-emoji";
 const DEFAULT_FONT_BYTES: &[u8] = include_bytes!("../fonts/sourcesanspro-regular.ttf");
 const UI_FONT_BYTES: &[u8] = include_bytes!("../fonts/WorkSans-Numeric.ttf");
 
+/// Empties Skia's glyph cache and the HarfBuzz face cache. Both keep font
+/// bytes alive after the `FontStore` that loaded them is dropped.
+pub fn release_font_caches() {
+    skia::graphics::purge_font_cache();
+    skia::shaper::Shaper::purge_caches();
+}
+
 pub fn default_font() -> String {
     let family = FontFamily::new(default_font_uuid(), 400, FontStyle::Normal);
     format!("{}", family)
@@ -33,7 +40,12 @@ pub struct FontStore {
 
 impl FontStore {
     pub fn try_new() -> Result<Self> {
-        let font_mgr = FontMgr::new();
+        // custom_empty: FreeType-backed manager with no system scan. FontMgr::new()
+        // calls SkFontMgr_NewSystem, which on wasm tries to opendir font paths and
+        // aborts when Emscripten is built with -sFILESYSTEM=0 (exporter + browser).
+        let font_mgr = FontMgr::custom_empty().ok_or(Error::CriticalError(
+            "Failed to create empty FontMgr".to_string(),
+        ))?;
         let font_provider = load_default_provider(&font_mgr);
         let mut font_collection = skia::textlayout::FontCollection::new();
         font_collection.set_default_font_manager(FontMgr::from(font_provider.clone()), None);
@@ -47,7 +59,7 @@ impl FontStore {
         let debug_font = skia::Font::new(debug_typeface, 12.0);
 
         let ui_typeface = font_mgr
-            .new_from_data(UI_FONT_BYTES, None)
+            .new_from_data(skia::Data::new_copy(UI_FONT_BYTES), None)
             .ok_or(Error::CriticalError("Failed to load UI font".to_string()))?;
         let ui_font = skia::Font::new(ui_typeface, 12.0);
 
@@ -87,6 +99,22 @@ impl FontStore {
         &mut self,
         family: FontFamily,
         font_data: &[u8],
+        is_emoji: bool,
+        is_fallback: bool,
+    ) -> Result<()> {
+        self.add_data(
+            family,
+            skia::Data::new_copy(font_data),
+            is_emoji,
+            is_fallback,
+        )
+    }
+
+    /// Like `add`, but the typeface shares `font_data` instead of copying it.
+    pub(crate) fn add_data(
+        &mut self,
+        family: FontFamily,
+        font_data: skia::Data,
         is_emoji: bool,
         is_fallback: bool,
     ) -> Result<()> {
@@ -265,7 +293,7 @@ fn load_default_provider(font_mgr: &FontMgr) -> skia::textlayout::TypefaceFontPr
 
     let family = FontFamily::new(default_font_uuid(), 400, FontStyle::Normal);
     let font = font_mgr
-        .new_from_data(DEFAULT_FONT_BYTES, None)
+        .new_from_data(skia::Data::new_copy(DEFAULT_FONT_BYTES), None)
         .expect("Failed to load font");
     font_provider.register_typeface(font, family.alias().as_str());
 

@@ -16,7 +16,8 @@
    [app.common.types.tokens-status :as ctos]
    [clojure.set :as set]
    [cuerdas.core :as str]
-   [malli.core :as m]))
+   [malli.core :as m]
+   [tokenscript.processor :as tsp]))
 
 ;; Change this to :info :debug or :trace to debug this module, or :warn to reset to default
 (log/set-level! :warn)
@@ -81,15 +82,20 @@
    ::sm/text])  ;; Leave references or formulas to be checked by the resolver
 
 (def schema:token-value-typography-map
-  [:map
-   [:font-family {:optional true} schema:token-value-font-family]
-   [:font-size {:optional true} schema:token-value-numeric]
-   [:font-weight {:optional true} schema:token-value-font-weight]
-   [:line-height {:optional true} schema:token-value-percent]
-   [:letter-spacing {:optional true} schema:token-value-generic]
-   [:paragraph-spacing {:optional true} schema:token-value-generic]
-   [:text-decoration {:optional true} schema:token-value-generic]
-   [:text-case {:optional true} schema:token-value-generic]])
+  [:and
+   [:map
+    [:font-family {:optional true} schema:token-value-font-family]
+    [:font-size {:optional true} schema:token-value-numeric]
+    [:font-weight {:optional true} schema:token-value-font-weight]
+    [:line-height {:optional true} schema:token-value-percent]
+    [:letter-spacing {:optional true} schema:token-value-generic]
+    [:paragraph-spacing {:optional true} schema:token-value-generic]
+    [:text-decoration {:optional true} schema:token-value-generic]
+    [:text-case {:optional true} schema:token-value-generic]]
+   [:fn (fn [value]
+          (and (seq value)
+               (or (not (contains? value :line-height))
+                   (contains? value :font-size))))]])
 
 (def schema:token-value-typography
   [:or
@@ -97,7 +103,7 @@
    schema:token-value-composite-ref])
 
 (def schema:token-value-shadow-vector
-  [:vector
+  [:vector {:min 1}
    [:map
     [:offset-x :string]
     [:offset-y :string]
@@ -108,13 +114,7 @@
        (fn [blur]
          (let [n (d/parse-double blur)]
            (or (nil? n) (not (< n 0)))))]]]
-    [:spread
-     [:and
-      :string
-      [:fn {:error/fn #(tr "workspace.tokens.shadow-token-spread-value-error")}
-       (fn [spread]
-         (let [n (d/parse-double spread)]
-           (or (nil? n) (not (< n 0)))))]]]
+    [:spread :string]
     [:color :string]
     [:inset {:optional true} :boolean]]])
 
@@ -152,15 +152,21 @@
     #(and (some? tokens-tree)
           (not (ctob/token-name-path-exists? % tokens-tree)))]])
 
+(defn- node-name-base-schema
+  "The length and the characters every name of a token group passes."
+  []
+  [:and
+   [:string {:min 1 :max 255 :error/fn #(str (:value %) (tr "workspace.tokens.token-name-length-validation-error"))}]
+   (-> cto/schema:token-node-name
+       (sm/update-properties assoc :error/fn #(str (:value %) (tr "workspace.tokens.token-name-validation-error"))))])
+
 (defn make-node-token-name-schema
   "Dynamically generates a schema to check the name of a token node, that may be a final token or a group.
    This runs same checks as make-token-name-schema, but for all tokens that will be renamed by this change,
    if the group already contains tokens."
   [active-tokens tokens-tree node]
   [:and
-   [:string {:min 1 :max 255 :error/fn #(str (:value %) (tr "workspace.tokens.token-name-length-validation-error"))}]
-   (-> cto/schema:token-node-name
-       (sm/update-properties assoc :error/fn #(str (:value %) (tr "workspace.tokens.token-name-validation-error"))))
+   (node-name-base-schema)
    [:fn {:error/fn #(tr "workspace.tokens.token-name-duplication-validation-error" (:value %))}
     (fn [name]
       (let [current-path (:path node)
@@ -282,6 +288,7 @@
   [tokens-lib set-id]
   [:and
    [:string {:min 1 :max 255 :error/fn #(str (:value %) (tr "workspace.tokens.token-name-length-validation-error"))}]
+   [:fn #(not (str/blank? (ctob/normalize-set-name %)))]
    [:fn {:error/fn #(tr "errors.token-set-already-exists")}
     (fn [name]
       (or (nil? tokens-lib)
@@ -322,6 +329,7 @@
   [tokens-lib group theme-id]
   [:and
    [:string {:min 1 :max 255 :error/fn #(str (:value %) (tr "workspace.tokens.token-name-length-validation-error"))}]
+   [:fn #(not (str/blank? %))]
    [:fn {:error/fn #(tr "errors.token-theme-already-exists" (str group "/" (:value %)))}
     (fn [name]
       (or (nil? tokens-lib)
@@ -444,19 +452,18 @@
                                                      (contains? active-theme-paths (ctob/get-theme-path %))))
                                        (mapcat :sets))
                                  (ctob/get-themes tokens-lib))
-        active-set-ids     (into #{}
-                                 (comp (map #(ctob/get-set-by-name tokens-lib %))
-                                       (remove nil?)
-                                       (map ctob/get-id))
-                                 active-set-names)]
+        active-set-ids     (ctob/get-set-ids-by-name tokens-lib active-set-names)]
     (ctos/make-tokens-status :active-theme-ids active-theme-ids
                              :active-set-ids active-set-ids)))
 
 (defn ensure-tokens-lib
-  "Ensure file-data has a :tokens-lib or :tokens-source, and also a :tokens-status, creating them if necessary."
+  "Ensure file-data has a :tokens-lib or an external :tokens-source, and also a :tokens-status,
+   creating them if necessary."
   [file-data]
   (cond-> file-data
-    (nil? (:tokens-source file-data))
+    (let [tokens-source (:tokens-source file-data)]
+      (or (nil? tokens-source)
+          (= tokens-source (:id file-data))))
     (update :tokens-lib #(or % (ctob/make-tokens-lib)))
 
     :always
@@ -481,9 +488,12 @@
   (or (:tokens-source file-data) (:id file-data)))
 
 (defn set-tokens-source
+  "Set the tokens source of the file. Setting it to nil or to the file itself
+   removes the attribute, so the file uses its own tokens-lib."
   [file-data tokens-source]
   (assert (or (nil? tokens-source) (uuid? tokens-source)) "expected nil or valid uuid")
-  (if (nil? tokens-source)
+  (if (or (nil? tokens-source)
+          (= tokens-source (:id file-data)))
     (dissoc file-data :tokens-source)
     (assoc file-data :tokens-source tokens-source)))
 
@@ -510,7 +520,9 @@
        (effective-tokens-source? file-data (:id file-data))))
 
 (defn editable-tokens?
-  "Returns true if the file-data is its own tokens source."
+  "Returns true if the file-data is its own tokens source.
+   Call only with the current local file's data. This predicate does not check
+   which file is open; callers must reject connected libraries first."
   [file-data]
   (effective-tokens-source? file-data (:id file-data)))
 
@@ -534,16 +546,78 @@
   [file-data f & args]
   (d/update-when file-data :tokens-status #(apply f % args)))
 
+(defn get-own-tokens-status
+  "The tokens status of the file's own tokens-lib, kept aside while the
+   tokens source is an external library."
+  [file-data]
+  (:own-tokens-status file-data))
+
+(defn set-own-tokens-status
+  "Keep aside the tokens status of the file's own tokens-lib. Setting it to
+   nil removes the attribute."
+  [file-data tokens-status]
+  (assert (or (nil? tokens-status) (ctos/tokens-status? tokens-status))
+          "expected nil or valid tokens-status")
+  (if (nil? tokens-status)
+    (dissoc file-data :own-tokens-status)
+    (assoc file-data :own-tokens-status tokens-status)))
+
+(defn detach-tokens-source
+  "Make the file its own tokens source again, restoring the tokens status
+   kept aside for its own tokens-lib. If none was kept, the tokens status
+   is removed."
+  [file-data]
+  (let [own-tokens-status (get-own-tokens-status file-data)]
+    (if (some? own-tokens-status)
+      (-> file-data
+          (set-tokens-source nil)
+          (set-own-tokens-status nil)
+          (assoc :tokens-status own-tokens-status))
+      (-> file-data
+          (set-tokens-source nil)
+          (dissoc :tokens-status)))))
+
+(defn absorb-tokens-lib
+  "Copy the tokens-lib of the library into the file, replacing the
+   previous one if any, and unset the tokens-source, so the file becomes
+   its own tokens source.
+
+   The tokens-status of the file is preserved. If the file has none, the
+   one of the library is copied along with the tokens-lib.
+
+   If the library has no tokens-lib, only the tokens-source is unset, and
+   the file keeps its own tokens-lib, with the tokens status kept aside for
+   it if any. If there is no library-data, there is nothing to absorb and
+   the file is returned unchanged."
+  [file-data library-data]
+  (if (nil? library-data)
+    file-data
+    (let [tokens-lib (get-tokens-lib library-data)]
+      (if (nil? tokens-lib)
+        (let [own-tokens-status (get-own-tokens-status file-data)]
+          (cond-> (-> file-data
+                      (set-tokens-source nil)
+                      (set-own-tokens-status nil))
+            (some? own-tokens-status)
+            (assoc :tokens-status own-tokens-status)))
+        (let [tokens-status (or (get-tokens-status file-data)
+                                (get-tokens-status library-data))]
+          (cond-> (-> file-data
+                      (set-tokens-source nil)
+                      ;; The kept status refers to the replaced tokens-lib
+                      (set-own-tokens-status nil)
+                      (assoc :tokens-lib tokens-lib))
+            (some? tokens-status)
+            (assoc :tokens-status tokens-status)))))))
+
 ;; Tokens status with tokens lib
 
 (defn- calculate-active-sets
   "Obtain the set-ids that needs to be active for a particular set of theme ids"
   [active-theme-ids tokens-lib]
   (let [active-themes (map #(ctob/get-theme tokens-lib %) active-theme-ids)
-        active-set-names (reduce set/union #{} (map :sets active-themes))
-        active-sets (map #(ctob/get-set-by-name tokens-lib %) active-set-names)
-        active-set-ids (into #{} (map ctob/get-id) active-sets)]
-    active-set-ids))
+        active-set-names (reduce set/union #{} (map :sets active-themes))]
+    (ctob/get-set-ids-by-name tokens-lib active-set-names)))
 
 (defn get-active-themes
   "Return an ordered sequence of active themes"
@@ -706,6 +780,126 @@
             (d/ordered-map)
             ordered-active)))
 
+(defn- token-set-entries
+  "The tokens of `sets` as tokenscript takes them: `[[set-id tokens] ..]`
+  in the given order, later sets taking precedence."
+  [sets]
+  (mapv (fn [set] [(ctob/get-id set) (ctob/get-tokens- set)]) sets))
+
+(defn get-active-token-sets
+  "The active sets unmerged (see `token-set-entries`), the sets
+  `get-tokens-in-active-sets` merges."
+  [tokens-status tokens-lib]
+  (assert (ctos/tokens-status? tokens-status) "expected valid tokens-status")
+  (assert (ctob/tokens-lib? tokens-lib) "expected valid tokens-lib")
+  (let [active-set-ids (ctos/get-active-set-ids tokens-status)]
+    (-> (filter #(contains? active-set-ids (ctob/get-id %)) (ctob/get-sets tokens-lib))
+        (token-set-entries))))
+
+(defn get-token-sets
+  "Every set of `tokens-lib` unmerged (see `token-set-entries`), active
+  or not, in the library's order."
+  [tokens-lib]
+  (token-set-entries (ctob/get-sets tokens-lib)))
+
+(defn rename-scope
+  "Which sets a rename of tokens of the set `set-id` reaches: every set for
+  `:all` (or no scope), the active ones for `:active`, only that one for
+  `:set`. The renamed set is always among them."
+  [file-data scope set-id]
+  (case scope
+    (nil :all) :all
+    :set #{set-id}
+    :active (cond-> (if-let [tokens-status (get-tokens-status file-data)]
+                      (into #{} (map ctob/get-id) (get-active-sets tokens-status (get-tokens-lib file-data)))
+                      #{})
+              (some? set-id) (conj set-id))))
+
+(defn rename-scope-choice?
+  "Whether a rename of the tokens `names` of the set `set-id` leaves the
+  user a choice of the sets it reaches: only when a token of another set
+  refers to one of them."
+  [tokens-lib set-id names]
+  (let [names (into #{} (remove nil?) names)]
+    (boolean
+     (and (some? tokens-lib)
+          (seq names)
+          (some (fn [[referring-set-id _]] (not= referring-set-id set-id))
+                (tsp/referencing-tokens (get-token-sets tokens-lib) names
+                                        {:scope :all :token-value :value}))))))
+
+(defn token-rename-collisions
+  "Why tokens of the set `set-id` can not take the new names of `renames`:
+  a name the set keeps, or one below a token or above other tokens of
+  `sets`, every set for `:all`."
+  [tokens-lib set-id renames sets]
+  (tsp/rename-collisions (get-token-sets tokens-lib) renames {:set set-id :scope sets}))
+
+(defn with-token-rename-check
+  "`schema` of the token form, refusing also a new name for the token
+  `old-name` of the set `set-id` that collides with a token of any set
+  (see `token-rename-collisions`)."
+  [schema tokens-lib set-id old-name]
+  [:and schema
+   [:fn {:error/field :name
+         :error/fn #(tr "workspace.tokens.token-name-duplication-validation-error" (get-in % [:value :name]))}
+    (fn [{:keys [name]}]
+      (or (nil? name)
+          (= name old-name)
+          (empty? (token-rename-collisions tokens-lib set-id {old-name name} :all))))]])
+
+(defn make-group-name-schema
+  "Checks a new name for a group of tokens of `type`: none of the tokens it
+  moves may collide with a token of any set, and none it copies for
+  `duplicate?` with a token of its own set (see `token-rename-collisions`)."
+  [tokens-lib set-id type node duplicate?]
+  (let [tokens (ctob/get-tokens tokens-lib set-id)]
+    [:map
+     [:name
+      [:and
+       (node-name-base-schema)
+       [:fn {:error/fn #(tr "workspace.tokens.token-name-duplication-validation-error" (:value %))}
+        (fn [name]
+          (let [renames (ctob/token-group-renames tokens type node name)]
+            (empty? (if duplicate?
+                      (token-rename-collisions tokens-lib set-id (map (fn [[_ new-name]] [nil new-name]) renames) #{set-id})
+                      (token-rename-collisions tokens-lib set-id renames :all)))))]]]]))
+
+(defn get-active-token-sets-force
+  "Same as `get-active-token-sets` but force-including a set by id. A set
+  that is not active comes first, with the lowest precedence, as in
+  `get-tokens-in-active-sets-force`."
+  [tokens-status tokens-lib force-set-id]
+  (assert (uuid? force-set-id) "expected valid set id")
+  (let [forced (when-not (contains? (ctos/get-active-set-ids tokens-status) force-set-id)
+                 (ctob/get-set tokens-lib force-set-id))]
+    (cond->> (get-active-token-sets tokens-status tokens-lib)
+      forced (into (token-set-entries [forced])))))
+
+(defn get-token-sets-for-edit
+  "Every set of the library unmerged (see `token-set-entries`), with
+  `set-id` moved last so its tokens take precedence: the sets
+  `get-all-tokens-map` merges with the set of a token being edited on
+  top."
+  [tokens-lib set-id]
+  (assert (ctob/tokens-lib? tokens-lib) "expected valid tokens-lib")
+  (let [sets   (ctob/get-sets tokens-lib)
+        target (when set-id (d/seek #(= set-id (ctob/get-id %)) sets))]
+    (-> (cond-> (into [] (remove #(identical? % target)) sets)
+          target (conj target))
+        (token-set-entries))))
+
+(defn without-token
+  "`sets` (see `token-set-entries`) with the token `token-name` left out of
+  every set. A set without it stays the same object, so tokenscript skips
+  it as unchanged."
+  [sets token-name]
+  (mapv (fn [[set-id tokens :as entry]]
+          (if (contains? tokens token-name)
+            [set-id (dissoc tokens token-name)]
+            entry))
+        sets))
+
 (defn sync-tokens-status-with-lib
   "Synchronizes tokens status with the current tokens lib:
    - Delete any theme or set that no longer exists in the lib.
@@ -732,3 +926,89 @@
                   :removed-sets (count (set/difference active-set-ids valid-set-ids)))
         (ctos/set-tokens-status tokens-status valid-theme-ids valid-set-ids))
       tokens-status)))
+
+(defn ids->names
+  "Converts the ids inside a tokens status into full name paths."
+  [tokens-status tokens-lib]
+  (if tokens-lib
+    (let [active-theme-ids   (ctos/get-active-theme-ids tokens-status)
+          xf-theme-name      (comp (map #(ctob/get-theme tokens-lib %))
+                                   (remove nil?)
+                                   (map ctob/get-theme-path))
+          active-theme-names (into #{} xf-theme-name active-theme-ids)
+
+          active-set-ids     (ctos/get-active-set-ids tokens-status)
+          xf-set-name        (comp (map #(ctob/get-set tokens-lib %))
+                                   (remove nil?)
+                                   (map ctob/get-name))
+          active-set-names   (into #{} xf-set-name active-set-ids)]
+
+      {:active-themes active-theme-names
+       :active-sets active-set-names})
+    {:active-themes #{}
+     :active-sets #{}}))
+
+(defn names->ids
+  "Converts the full name paths in the structure in themes and sets ids."
+  [tokens-lib tokens-status-names]
+  (if tokens-lib
+    (let [xf-theme-id      (comp (map #(ctob/get-theme-by-path tokens-lib %))
+                                 (remove nil?)
+                                 (map ctob/get-id))
+          active-theme-ids (into #{} xf-theme-id (get tokens-status-names "activeThemes"))
+
+          active-set-ids   (ctob/get-set-ids-by-name tokens-lib (get tokens-status-names "activeSets"))]
+
+      {:active-theme-ids active-theme-ids
+       :active-set-ids active-set-ids})
+    {:active-theme-ids #{}
+     :active-set-ids #{}}))
+
+;; --- Tokens of some pages
+
+(defn page-token-names
+  "Names of the tokens that the shapes of `page` apply, and the token of its
+  background."
+  [{:keys [objects background-token]}]
+  (cond-> (into #{}
+                (mapcat (comp vals :applied-tokens))
+                (vals objects))
+    (some? background-token) (conj background-token)))
+
+(defn- value-references
+  "Names of the tokens that `value` references, also inside the values of
+  composite tokens."
+  [value]
+  (into #{}
+        (comp (filter string?)
+              (mapcat cto/find-token-value-references))
+        (tree-seq coll? seq value)))
+
+(defn get-active-tokens
+  "The active tokens of `tokens-lib` (with the tokens status of `file-data`):
+  enough to resolve the values of every page. A map of token name to
+  `{:name :type :value}`."
+  [file-data tokens-lib]
+  (let [tokens-status (get-tokens-status file-data)]
+    (when (and (some? tokens-lib) (some? tokens-status))
+      (not-empty
+       (update-vals (get-tokens-in-active-sets tokens-status tokens-lib)
+                    #(select-keys % [:name :type :value]))))))
+
+(defn get-pages-tokens
+  "The active tokens of `tokens-lib` (with the tokens status of `file-data`)
+  that the shapes of `pages` apply, and the tokens their values reference:
+  enough to resolve the values of those pages. A map of token name to
+  `{:name :type :value}`."
+  [file-data tokens-lib pages]
+  (when-let [active (get-active-tokens file-data tokens-lib)]
+    (loop [pending (into [] (comp (mapcat page-token-names) (distinct)) pages)
+           result  {}]
+      (if-let [token-name (peek pending)]
+        (let [pending (pop pending)
+              token   (get active token-name)]
+          (if (or (nil? token) (contains? result token-name))
+            (recur pending result)
+            (recur (into pending (value-references (:value token)))
+                   (assoc result token-name token))))
+        (not-empty result)))))

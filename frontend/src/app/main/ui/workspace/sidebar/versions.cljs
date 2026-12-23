@@ -16,11 +16,11 @@
    [app.main.data.workspace.versions :as dwv]
    [app.main.refs :as refs]
    [app.main.store :as st]
-   [app.main.ui.components.dropdown :refer [dropdown]]
-   [app.main.ui.components.select :refer [select]]
    [app.main.ui.dashboard.subscription :refer [get-subscription-type]]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
+   [app.main.ui.ds.controls.select :refer [select*]]
    [app.main.ui.ds.foundations.assets.icon :as i]
+   [app.main.ui.ds.layout.menu :refer [menu-item*]]
    [app.main.ui.ds.product.cta :refer [cta*]]
    [app.main.ui.ds.product.empty-state :refer [empty-state*]]
    [app.main.ui.ds.product.milestone :refer [milestone*]]
@@ -34,6 +34,10 @@
 
 (def ^:private versions
   (l/derived :workspace-versions st/state))
+
+(def menu-open-ref
+  "True while a menu in the History tab is open."
+  (l/derived #(some? (:menu %)) versions))
 
 (defn- get-versions-stored-days
   [team profile]
@@ -65,6 +69,9 @@
       (tr "workspace.versions.warning.subtext" support-email))))
 
 (defn- group-snapshots
+  "History entries of `data`: each pinned version, and the system
+  snapshots grouped by day, the copies kept before a repair apart from
+  the autosaves."
   [data]
   (->> (concat
         (->> data
@@ -72,12 +79,15 @@
              (map #(assoc % :type :version)))
         (->> data
              (filter #(= "system" (:created-by %)))
-             (group-by #(ct/format-inst (:created-at %) :iso-date))
-             (map (fn [[day entries]]
+             (group-by (juxt #(ct/format-inst (:created-at %) :iso-date)
+                             #(if (dwv/repair-snapshot? %) :repair :autosave)))
+             (map (fn [[[day kind] entries]]
                     {:type :snapshot
+                     :kind kind
                      :created-at (ct/inst day)
                      :snapshots entries}))))
-       (sort-by :created-at)
+       ;; On the same day the copies before a repair come above the autosaves
+       (sort-by (juxt :created-at #(if (= :repair (:kind %)) 1 0)))
        (map-indexed (fn [index item]
                       (assoc item :index index)))
        (reverse)))
@@ -85,10 +95,6 @@
 (defn- on-name-input-focus
   [event]
   (dom/select-text! (dom/get-target event)))
-
-(defn- extract-id-from-event
-  [event]
-  (-> event dom/get-current-target (dom/get-data "id") uuid/parse))
 
 (defn- on-create-version
   []
@@ -122,6 +128,15 @@
   [id]
   (st/emit! (dwv/unlock-version id)))
 
+(defn- use-menu-tracking
+  "Record the menu `id` as the open menu of the panel while `open` is
+  true, so the panel leaves the next Escape to it."
+  [id open]
+  (mf/with-effect [id open]
+    (when ^boolean open
+      (st/emit! (dwv/open-menu id))
+      #(st/emit! (dwv/close-menu id)))))
+
 (mf/defc version-entry*
   {::mf/private true}
   [{:keys [entry current-profile on-preview on-restore on-delete on-rename on-lock on-unlock on-edit on-cancel-edit is-editing]}]
@@ -130,17 +145,17 @@
 
         created-by (get profiles (:profile-id entry))
 
-        on-open-menu
-        (mf/use-fn #(reset! show-menu? true))
+        entry-ref        (mf/use-ref nil)
+        restore-focus-ref (mf/use-ref false)
 
-        on-close-menu
-        (mf/use-fn #(reset! show-menu? false))
+        on-menu-open-change
+        (mf/use-fn #(reset! show-menu? %))
 
         on-edit
         (mf/use-fn
          (mf/deps on-edit entry)
-         (fn [event]
-           (on-edit (:id entry) event)))
+         (fn []
+           (on-edit (:id entry) nil)))
 
         on-preview
         (mf/use-fn
@@ -159,9 +174,9 @@
         on-delete
         (mf/use-callback
          (mf/deps entry on-delete)
-         (fn [event]
+         (fn []
            (when (fn? on-delete)
-             (on-delete (:id entry) event))))
+             (on-delete (:id entry)))))
 
         on-lock
         (mf/use-callback
@@ -176,6 +191,19 @@
          (fn []
            (when on-unlock
              (on-unlock (:id entry)))))
+
+        on-menu-action
+        (mf/use-fn
+         (mf/deps on-edit on-preview on-restore on-lock on-unlock on-delete)
+         (fn [key]
+           (case key
+             "rename"  (on-edit)
+             "preview" (on-preview)
+             "restore" (on-restore)
+             "lock"    (on-lock)
+             "unlock"  (on-unlock)
+             "delete"  (on-delete)
+             nil)))
 
         on-name-input-blur
         (mf/use-fn
@@ -193,137 +221,125 @@
          (fn [event]
            (cond
              (kbd/enter? event)
-             (on-name-input-blur event)
+             (do
+               ;; Focus moves to the menu button while this key is
+               ;; still being handled; without this, the rest of the
+               ;; Enter press would activate the button and open the
+               ;; menu again.
+               (dom/prevent-default event)
+               (mf/set-ref-val! restore-focus-ref true)
+               (on-name-input-blur event))
 
              (kbd/esc? event)
              (when (fn? on-cancel-edit)
+               ;; This Escape only cancels the rename; keep it from the
+               ;; History panel, which would close on it.
+               (dom/stop-propagation event)
+               (mf/set-ref-val! restore-focus-ref true)
                (on-cancel-edit (:id entry) event)))))]
 
-    [:li {:class (stl/css :version-entry-wrap)}
-     [:> milestone* {:label (:label entry)
-                     :profile created-by
-                     :editing is-editing
-                     :created-at (:created-at entry)
-                     :locked (some? (:locked-by entry))
-                     :on-open-menu on-open-menu
-                     :on-focus-input on-name-input-focus
-                     :on-blur-input on-name-input-blur
-                     :on-key-down-input on-name-input-key-down}]
+    (use-menu-tracking (:id entry) @show-menu?)
 
-     [:& dropdown {:show @show-menu?
-                   :on-close on-close-menu}
-      (let [current-user-id  (:id current-profile)
-            locked-by-id     (:locked-by entry)
-            im-the-owner?    (= current-user-id (:id created-by))
-            is-locked-by-me? (= current-user-id locked-by-id)
-            is-locked?       (some? locked-by-id)
-            can-delete?      (or (not is-locked?)
-                                 (and is-locked?
-                                      is-locked-by-me?))]
-        [:ul {:class (stl/css :version-options-dropdown)}
-         (when im-the-owner?
-           [:li {:class (stl/css :menu-option)
-                 :role "button"
-                 :on-click on-edit}
-            (tr "labels.rename")])
+    ;; Ending the rename from the keyboard removes the focused input and
+    ;; leaves focus on the body, outside the History panel, where the
+    ;; next Escape would not reach it. Give focus back to the menu button
+    ;; that started the rename. It runs once the input is gone, so its
+    ;; blur handler cannot rename again.
+    (mf/with-effect [is-editing]
+      (when (and (not ^boolean is-editing)
+                 ^boolean (mf/ref-val restore-focus-ref))
+        (mf/set-ref-val! restore-focus-ref false)
+        (some-> (mf/ref-val entry-ref)
+                (dom/query "button")
+                (dom/focus!))))
 
-         [:li {:class (stl/css :menu-option)
-               :role "button"
-               :on-click on-preview}
-          (tr "workspace.versions.button.preview")]
+    [:li {:ref entry-ref
+          :class (stl/css :version-entry-wrap)}
+     (let [current-user-id  (:id current-profile)
+           locked-by-id     (:locked-by entry)
+           im-the-owner?    (= current-user-id (:id created-by))
+           is-locked-by-me? (= current-user-id locked-by-id)
+           is-locked?       (some? locked-by-id)
+           can-delete?      (or (not is-locked?)
+                                (and is-locked?
+                                     is-locked-by-me?))]
+       [:> milestone* {:label (:label entry)
+                       :profile created-by
+                       :editing is-editing
+                       :created-at (:created-at entry)
+                       :locked is-locked?
+                       :is-menu-open @show-menu?
+                       :on-menu-open-change on-menu-open-change
+                       :on-menu-action on-menu-action
+                       :on-focus-input on-name-input-focus
+                       :on-blur-input on-name-input-blur
+                       :on-key-down-input on-name-input-key-down}
+        (when im-the-owner?
+          [:> menu-item* {:id "rename"} (tr "labels.rename")])
+        [:> menu-item* {:id "preview"} (tr "workspace.versions.button.preview")]
+        [:> menu-item* {:id "restore"} (tr "labels.restore")]
+        (cond
+          is-locked-by-me?
+          [:> menu-item* {:id "unlock"} (tr "labels.unlock")]
 
-         [:li {:class (stl/css :menu-option)
-               :role "button"
-               :on-click on-restore}
-          (tr "labels.restore")]
-
-         (cond
-           is-locked-by-me?
-           [:li {:class (stl/css :menu-option)
-                 :role "button"
-                 :on-click on-unlock}
-            (tr "labels.unlock")]
-
-           (and im-the-owner? (not is-locked?))
-           [:li {:class (stl/css :menu-option)
-                 :role "button"
-                 :on-click on-lock}
-            (tr "labels.lock")])
-
-         (when can-delete?
-           [:li {:class (stl/css :menu-option)
-                 :role "button"
-                 :on-click on-delete}
-            (tr "labels.delete")])])]]))
+          (and im-the-owner? (not is-locked?))
+          [:> menu-item* {:id "lock"} (tr "labels.lock")])
+        (when can-delete?
+          [:> menu-item* {:id "delete"} (tr "labels.delete")])])]))
 
 (mf/defc snapshot-entry*
   [{:keys [entry on-pin-snapshot on-restore-snapshot on-preview-snapshot]}]
 
   (let [open-menu* (mf/use-state nil)
-        entry-ref (mf/use-ref nil)
+        open-menu  (deref open-menu*)
 
-        on-pin-snapshot
-        (mf/use-fn
-         (mf/deps on-pin-snapshot)
-         (fn [event]
-           (when (fn? on-pin-snapshot)
-             (on-pin-snapshot (extract-id-from-event event) event))))
-
-        on-restore-snapshot
-        (mf/use-fn
-         (mf/deps on-restore-snapshot)
-         (fn [event]
-           (when (fn? on-restore-snapshot)
-             (on-restore-snapshot (extract-id-from-event event) event))))
-
-        on-preview-snapshot
-        (mf/use-fn
-         (mf/deps on-preview-snapshot)
-         (fn [event]
-           (when (fn? on-preview-snapshot)
-             (on-preview-snapshot (extract-id-from-event event) event))))
-
-        on-open-snapshot-menu
+        ;; Opening a DS menu closes every other one, and the closed ones
+        ;; report it too: only the open row may clear the state.
+        on-menu-open-change
         (mf/use-fn
          (mf/deps entry)
-         (fn [index event]
-           (let [snapshot   (nth (:snapshots entry) index)
-                 current-bb (-> entry-ref mf/ref-val dom/get-bounding-rect :top)
-                 target-bb  (-> event dom/get-target dom/get-bounding-rect :top)
-                 offset     (+ (- target-bb current-bb) 32)]
-             (swap! open-menu* assoc
-                    :snapshot (:id snapshot)
-                    :offset offset))))]
+         (fn [index open]
+           (if ^boolean open
+             (reset! open-menu* {:index index
+                                 :snapshot (:id (nth (:snapshots entry) index))})
+             (swap! open-menu* #(when (not= index (:index %)) %)))))
 
-    [:li {:ref entry-ref :class (stl/css :version-entry-wrap)}
+        on-menu-action
+        (mf/use-fn
+         (mf/deps open-menu on-preview-snapshot on-restore-snapshot on-pin-snapshot)
+         (fn [key]
+           (let [id (:snapshot open-menu)
+                 f  (case key
+                      "preview" on-preview-snapshot
+                      "restore" on-restore-snapshot
+                      "pin"     on-pin-snapshot
+                      nil)]
+             (when (fn? f)
+               (f id)))))]
+
+    (use-menu-tracking (:snapshot open-menu) (some? open-menu))
+
+    [:li {:class (stl/css :version-entry-wrap)}
      [:> milestone-group*
-      {:label (tr "workspace.versions.autosaved.version"
-                  (ct/format-inst (:created-at entry) :localized-date))
+      {:label (let [day (ct/format-inst (:created-at entry) :localized-date)]
+                (if (= :repair (:kind entry))
+                  (tr "workspace.versions.repair.version" day)
+                  (tr "workspace.versions.autosaved.version" day)))
        :snapshots (mapv :created-at (:snapshots entry))
-       :on-menu-click on-open-snapshot-menu}]
-
-     [:& dropdown {:show (some? @open-menu*)
-                   :on-close #(reset! open-menu* nil)}
-      [:ul {:class (stl/css :version-options-dropdown)
-            :style {"--offset" (dm/str (:offset @open-menu*) "px")}}
-       [:li {:class (stl/css :menu-option)
-             :role "button"
-             :data-id (dm/str (:snapshot @open-menu*))
-             :on-click on-preview-snapshot}
-        (tr "workspace.versions.button.preview")]
-       [:li {:class (stl/css :menu-option)
-             :role "button"
-             :data-id (dm/str (:snapshot @open-menu*))
-             :on-click on-restore-snapshot}
-        (tr "workspace.versions.button.restore")]
-       [:li {:class (stl/css :menu-option)
-             :role "button"
-             :data-id (dm/str (:snapshot @open-menu*))
-             :on-click on-pin-snapshot}
-        (tr "workspace.versions.button.pin")]]]]))
+       :menu-index (:index open-menu)
+       :on-menu-open-change on-menu-open-change
+       :on-menu-action on-menu-action}
+      [:> menu-item* {:id "preview"} (tr "workspace.versions.button.preview")]
+      [:> menu-item* {:id "restore"} (tr "workspace.versions.button.restore")]
+      [:> menu-item* {:id "pin"} (tr "workspace.versions.button.pin")]]]))
 
 (mf/defc versions-toolbox*
-  []
+  "History tab of the panel. `on-focus-lost` is called when the focus
+  would leave the panel, so the panel can take it back and receive the
+  next Escape: when Escape closes the author filter list (a list closed
+  by a choice keeps the focus on the filter), and when a deleted version
+  takes its menu button, which had the focus, away."
+  [{:keys [on-focus-lost]}]
   (let [profiles (mf/deref refs/profiles)
         profile  (mf/deref refs/profile)
         team     (mf/deref refs/team)
@@ -381,37 +397,81 @@
 
         on-change-filter
         (mf/use-fn
-         (fn [filter-value]
-           (cond
-             (= :all filter-value)
-             (st/emit! (dwv/update-versions-state {:filter nil}))
+         (mf/deps profile)
+         (fn [id]
+           (case id
+             "all" (st/emit! (dwv/update-versions-state {:filter nil}))
+             "own" (st/emit! (dwv/update-versions-state {:filter (:id profile)}))
+             (st/emit! (dwv/update-versions-state {:filter (uuid/parse id)})))))
 
-             (= :own filter-value)
-             (st/emit! (dwv/update-versions-state {:filter (:id profile)}))
+        ;; Whether the last key pressed on the filter was Escape
+        filter-escape-ref
+        (mf/use-ref false)
 
-             :else
-             (st/emit! (dwv/update-versions-state {:filter filter-value})))))
+        deleted-ref
+        (mf/use-ref false)
+
+        on-delete
+        (mf/use-fn
+         (fn [id]
+           (mf/set-ref-val! deleted-ref true)
+           (on-delete-version id)))
+
+        on-filter-key-down
+        (mf/use-fn
+         (fn [event]
+           (mf/set-ref-val! filter-escape-ref (kbd/esc? event))))
+
+        on-filter-open-change
+        (mf/use-fn
+         (mf/deps on-focus-lost)
+         (fn [open]
+           (if ^boolean open
+             (st/emit! (dwv/open-menu :filter))
+             (do
+               (st/emit! (dwv/close-menu :filter))
+               (when (and (fn? on-focus-lost)
+                          (mf/ref-val filter-escape-ref))
+                 (on-focus-lost))))
+           (mf/set-ref-val! filter-escape-ref false)))
+
+        selected-filter
+        (let [filter-id (:filter state)]
+          (cond
+            (nil? filter-id) "all"
+            (= filter-id (:id profile)) "own"
+            :else (str filter-id)))
 
         options
-        (mf/with-memo [users profile]
+        (mf/with-memo [users profile profiles]
           (let [current-profile-id (get profile :id)]
-            (into [{:value :all :label (tr "workspace.versions.filter.all")}
-                   {:value :own :label (tr "workspace.versions.filter.mine")}]
+            (into [{:id "all" :label (tr "workspace.versions.filter.all")}
+                   {:id "own" :label (tr "workspace.versions.filter.mine")}]
                   (keep (fn [id]
                           (when (not= id current-profile-id)
                             (when-let [fullname (-> profiles (get id) (get :fullname))]
-                              {:value id :label (tr "workspace.versions.filter.user" fullname)}))))
+                              {:id (str id) :label (tr "workspace.versions.filter.user" fullname)}))))
                   users)))]
 
     (mf/with-effect []
       (st/emit! (dwv/init-versions-state)))
 
+    ;; Once the deleted version is gone from the list, its menu button,
+    ;; where the closed menu left the focus, is gone too.
+    (mf/with-effect [data on-focus-lost]
+      (when (and ^boolean (mf/ref-val deleted-ref)
+                 (= (dom/get-active) (dom/get-body)))
+        (mf/set-ref-val! deleted-ref false)
+        (when (fn? on-focus-lost)
+          (on-focus-lost))))
+
     [:div {:class (stl/css :version-toolbox)}
-     [:& select
-      {:default-value :all
-       :aria-label (tr "workspace.versions.filter.label")
-       :options options
-       :on-change on-change-filter}]
+     [:div {:on-key-down-capture on-filter-key-down}
+      [:> select* {:default-selected selected-filter
+                   :aria-label (tr "workspace.versions.filter.label")
+                   :options options
+                   :on-change on-change-filter
+                   :on-open-change on-filter-open-change}]]
 
      (cond
        (= status :loading)
@@ -446,7 +506,7 @@
                                    :on-rename on-rename-version
                                    :on-preview on-preview-version
                                    :on-restore on-restore-version
-                                   :on-delete on-delete-version
+                                   :on-delete on-delete
                                    :on-lock on-lock-version
                                    :on-unlock on-unlock-version}]
 

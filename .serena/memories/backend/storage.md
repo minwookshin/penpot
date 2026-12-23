@@ -1,120 +1,24 @@
-# Backend Storage
+# Backend storage
 
-## Abstraction
+- Start at `app.storage` for metadata and upload lifecycle, `app.storage.schema` for logical buckets, `app.http.assets` for access, and `app.storage.{gc-touched,gc-deleted,pending-gc}` for cleanup. A Penpot bucket is metadata, not an S3 bucket or a filesystem path. Keep legacy backend names readable because persisted rows select their backend.
 
-- `app.storage` stores binary objects.
-- Each object has a `storage_object` database row.
-- The row stores the UUID, size, backend, timestamps, and Transit metadata.
-- The backend stores the binary content.
-- Supported backends are `:fs` and `:s3`.
-- FS uses one root directory and a UUID-derived path.
-- S3 uses one configured bucket and an optional prefix.
-- A Penpot bucket is metadata. It is not an S3 bucket or a filesystem directory.
-- FS and S3 use the same UUID-derived object path. The bucket does not change the path.
-- `PENPOT_OBJECTS_STORAGE_*` configures the current object backend.
-- Deprecated asset-storage config keys remain supported for migration.
-- Database rows keep the backend name. Keep the legacy `:assets-fs` and `:assets-s3` aliases.
+## Uploads, references and cleanup
 
-## Object Lifecycle
+- `put-object!` uses the storage pool, not the caller's transaction, to register a `pending` row, write the blob and promote the row. Resolving storage with `::db/reuse-conn true` does not put the upload inside the caller's transaction. Use connection reuse for metadata operations that must see or participate in that transaction; do not carry an owned connection outside its scope.
+- If the upload completes but the caller fails to attach a reference, a `valid` object marked `touched` is checked by `storage-gc-touched`. The collector checks references for the logical bucket before marking an object for deletion. Preserve touch-on-create at call sites that rely on this recovery. If an upload never promotes its row, `storage-pending-gc` owns cleanup instead; normal reads, deduplication and GC skip pending rows.
+- `objects-gc` touches blobs when it purges their domain references. Keep the read-only scan separate from chunk write transactions, and copy row values before buffering (`mem:backend/core`). `storage-gc-deleted` instead locks and deletes in short keyset chunks. Advance past failed or locked rows in the current sweep so one chunk cannot stall the rest; later sweeps retry. Physical deletion must tolerate a missing blob: rollback of a chunk does not restore bytes already removed.
+- A valid, unmarked upload object without an `upload_session_chunk` mapping is a leak signal **only for the `upload-session` bucket**. Other buckets have different references. Keep poison metadata rows from blocking an entire touched-object chunk; see the deferral path in `app.storage.gc-touched`.
+- `get-object`, `get-object-data` and `get-object-bytes` accept `{:include-deleted? true}`: `get-object` can then return a valid row marked for deletion, and the content readers take the already resolved object past its `:expired-at` check. Neither proves the backend still has the bytes.
+- `get-object-by-hash` returns an alive object by hash and bucket; pass `:backend` to look in the backend of a known object. File export uses it with `readable-object?` (a backend probe that answers false only when the blob is confirmed absent) to recover a referenced object that carries another bucket: a confirmed missing blob becomes an alias that emits the original bytes under a new id, while an indeterminate or transient probe error propagates. A probe does not prevent deletion before the later read.
 
-- `put-object!` creates the database row before it writes backend content.
-- Backend content is written only when the row is new.
-- A failed backend write can leave an unreferenced database row.
-- Callers often set `:touched-at` so garbage collection can remove such rows.
-- `get-object` excludes rows with `deleted_at`.
-- Existing object values can remain readable until physical deletion.
-- `:expired-at` blocks reads after the expiration time.
-- `del-object!` sets `deleted_at`. It does not remove backend content.
-- `storage-gc-deleted` removes the database row and backend content after the deletion delay.
-- `storage-gc-touched` finds references before it sets `deleted_at`.
-- `objects-gc` removes deleted domain rows and touches their storage object IDs.
-- Use `::db/reuse-conn true` with `sto/resolve` inside a database transaction.
+## Buckets, deduplication and access
 
-## Connection Reuse Details
+- A dedup hit is scoped by content hash, logical bucket and backend, not by user or file. It does not confer permission. If the shared blob is missing, repair it under the same ID so existing references survive. `tempfile`, `upload-session` and `job-resource` must stay out of deduplication.
+- The bucket is decided by the reference, not by the object: every reference requires the bucket of its row, and an object serves exactly one bucket, so references of different buckets that share an object split it in two, one per bucket. The v3 export keeps the object's bucket as a compatibility label; the import ignores that label, unknown or malformed values included, and assigns buckets from the references. A cross-bucket reference is a bug that the per-bucket GC check does not see: the object gets marked for deletion and the delete fails on the foreign key. `bfc/storage-bucket-by-kind` is the reference table and `bfc/reference-storage-id` resolves a reference to its object.
+- When adding a bucket, check the metadata schema, direct-asset access and touched-object handling together. Old rows with no bucket fall back to `file-media-object`; the compatibility buckets `file-data-fragment` and `file-change` are not current producers and have no touched-object collector case.
+- `tempfile` and `job-resource` require the owning profile; mismatches return 404. Only legacy `tempfile` can lack an owner. Job retention controls the lifetime of job resources; a touched resource remains protected while any job references it. See `mem:backend/jobs`.
+- Do not expose `file-data` object IDs as file access tokens. Authentication on the direct asset route does not replace file permissions; see `mem:backend/file-data-storage`. The bucket access matrix and redirect behavior live in `app.http.assets`.
 
-### `app.storage/resolve` patterns:
+## Metrics
 
-**1. Pool mode (default)** - `(sto/resolve cfg)`
-- Returns storage abstraction from config
-- Uses whatever database pool is available
-- **Safe to call outside transaction context**
-- Used in: `rpc/commands/media.clj:363`, `rpc/commands/auth.clj:327`, `rpc/commands/profile.clj:362`
-
-**2. Connection reuse mode** - `(sto/resolve cfg ::db/reuse-conn true)`
-- Internally calls `db/get-connection cfg` to obtain connectable
-- Configures storage with the specific connection from config
-- **Must be paired with transaction that owns this connection**
-- Used in: `features/fdata.clj:100`, `rpc/commands/media.clj:425`, `rpc/commands/files_thumbnails.clj:307,319`, `binfile/v3.clj:722`
-
-**3. Explicit configuration** - `(sto/configure storage conn)`
-- Sets `::db/conn` on storage map directly
-- Asserts `db/conn? connection` (storage.clj:349)
-- Used inside `db/tx-run!` blocks where `conn` is already available
-- Used in: `tasks/file_gc.clj:256`, `rpc/commands/files_thumbnails.clj:347,371`
-
-### Key Warning (from function notes):
-
-The improved note in `import-storage-objects` and `handle-persistence` warns:
-**Do not reuse the main database connection for storage operations within a transaction.** The storage upload process can fail mid-operation, leaving orphaned objects on the backend. If the outer transaction aborts, pending storage objects become unreconciliable because the storage subsystem registers its pending state in separate transactions.
-
-### Rule of Thumb for `sto/put-object!`:
-
-Since `put-object!` uses backend-specific operations (`impl/resolve-backend` + `impl/put-object`) and does not directly use `::db/conn` or `::db/pool`, **all usage of `put-object!` will never run inside a common transaction** (if configured at all). The storage backend operations are independent of the database transaction boundary.
-
-## Deduplication
-
-- Deduplication requires `::sto/deduplicate?`, a content hash, and bucket metadata.
-- The lookup matches hash, bucket, backend, and `deleted_at IS NULL`.
-- The lookup only considers rows with `status='valid'`; pending rows are invisible.
-- A hit whose blob is missing is repaired in place: the same row/id is kept,
-  and `put-object!` rewrites the blob under that id. This heals all existing
-  references to the object. If the rewrite fails, the row is left live and
-  valid for a later retry.
-- The lookup does not include file ID, profile ID, team ID, or organization ID.
-- Objects can therefore share content across users and files within one bucket.
-- Deleted objects are not reused.
-- `tempfile` objects never use deduplication, even when the caller requests it.
-- Use `sto/wrap-with-hash` when the caller already calculated the content hash.
-
-## Bucket Rules
-
-| Bucket | Content and references | Dedup | Direct `/assets/by-id` access | Cleanup |
-| --- | --- | --- | --- | --- |
-| `file-media-object` | Original file images and generated media thumbnails. References: `file_media_object.media_id` and `thumbnail_id`. | Yes | Public | Reference scan. |
-| `team-font-variant` | Font variants in `team_font_variant`. References: `woff1_file_id`, `woff2_file_id`, `otf_file_id`, and `ttf_file_id`. | Yes | Public | Reference scan. |
-| `file-object-thumbnail` | Frame and component thumbnails in `file_tagged_object_thumbnail.media_id`. | Yes | Public | Reference scan. |
-| `file-thumbnail` | File grid thumbnails in `file_thumbnail.media_id`. | Yes | Authentication required | Reference scan. |
-| `profile` | User and team profile photos. References: `profile.photo_id` and `team.photo_id`. | Yes | Authentication required | Reference scan. |
-| `organization` | Organization logos uploaded by the Nitrate management API. | Yes | Public | No reference scan. A touched object is deleted. |
-| `tempfile` | Export files and temporary font downloads. | No | Authentication required | No reference scan. A touched object uses a two-hour deletion delay. |
-| `upload-session` | Chunked-upload chunks. References: `upload_session_chunk.object_id` and `upload_session_chunk.session_id` (both NO ACTION DEFERRABLE: restrict semantics, procedural deletion). | No | Authentication required | No reference scan. A touched object is deleted after the delay; `gc-deleted` removes mappings before rows. |
-| `file-data` | Encoded file data when `file-data-backend` is `storage`. Reference metadata has `storage-ref-id`, `file-id`, and the `file_data` row ID. | Yes | Authentication required | Reference scan. |
-| `file-data-fragment` | Compatibility value for file-data fragments. The current backend has no dedicated producer for this bucket. | No current write semantics | Public | No touched-object collector case. |
-| `file-change` | Compatibility value for file changes. Current snapshots store data in `file_data`, not this bucket. | No current write semantics | Authentication required | No touched-object collector case. |
-
-- The valid bucket set lives in `app.storage/valid-buckets`.
-- `file-media-object` is the default bucket for old rows without bucket metadata.
-- Do not assign a new bucket without adding its access and cleanup behavior.
-- The touched-object collector raises an internal error for an unknown bucket.
-- It supports `file-media-object`, `team-font-variant`, `file-object-thumbnail`, `file-thumbnail`, `profile`, `file-data`, `tempfile`, `upload-session`, and `organization`.
-- It does not support `file-data-fragment` or `file-change`.
-
-## Access Rules
-
-- `app.http.assets` decides direct object authentication from the bucket.
-- Public buckets are `file-media-object`, `file-object-thumbnail`, `team-font-variant`, `file-data-fragment`, and `organization`.
-- Other valid buckets require a session or access-token profile ID.
-- File-media routes also require file read permission.
-- Non-public direct responses set `content-disposition: attachment`.
-- FS responses use `x-accel-redirect` for the configured asset path.
-- S3 responses use a presigned URL and an HTTP redirect.
-
-## File Data
-
-- `file-data-backend` accepts `legacy-db`, `db`, or `storage`.
-- `legacy-db` stores main data in `file.data` and snapshots in `file_change.data`.
-- `db` stores encoded data in `file_data.data`.
-- `storage` stores encoded data in storage subsystem with `file-data` bucket and keeps `data` nil in `file_data` table.
-- The `file_data.metadata.storage-ref-id` value points to the storage object.
-- `fdata/upsert!` touches a storage object from incoming metadata before it stores the new row.
-- File snapshots use `file_data` for snapshot data and `file_change` for snapshot metadata.
+- Logical storage operations, physical S3 SDK calls and asset HTTP requests count different things; do not add them together. `bucket` is logical object metadata; S3 `target` is the destination. Read metric definitions from `app.storage`, `app.storage.s3.metrics`, the GC jobs and `app.http.assets`. Wire metrics into the components, but do not let a recording failure change storage behavior.

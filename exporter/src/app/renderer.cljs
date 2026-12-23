@@ -9,7 +9,6 @@
   (:require
    [app.common.logging :as l]
    [app.common.spec :as us]
-   [app.config :as cf]
    [app.renderer.bitmap :as rb]
    [app.renderer.pdf :as rp]
    [app.renderer.svg :as rs]
@@ -26,6 +25,7 @@
 (s/def ::token ::us/string)
 (s/def ::filename ::us/string)
 (s/def ::is-wasm ::us/boolean)
+(s/def ::tokenscript ::us/boolean)
 (s/def ::job-id ::us/uuid)
 
 (s/def ::object
@@ -37,12 +37,12 @@
 
 (s/def ::render-params
   (s/keys :req-un [::file-id ::page-id ::scale ::token ::type ::objects]
-          :opt-un [::is-wasm ::job-id]))
+          :opt-un [::is-wasm ::job-id ::tokenscript]))
 
 (defn headless?
   "Whether `params` renders with render-wasm rather than a browser."
   [{:keys [is-wasm]}]
-  (and is-wasm (contains? cf/flags :wasm-export)))
+  (boolean is-wasm))
 
 (defn render
   [{:keys [type is-wasm] :as params} on-object]
@@ -52,7 +52,6 @@
     (when is-wasm
       (l/info :hint "render"
               :type type
-              :wasm-export (contains? cf/flags :wasm-export)
               :backend (if headless? "wasm" "browser")))
     (if headless?
       (rw/render params on-object)

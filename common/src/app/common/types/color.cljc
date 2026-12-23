@@ -119,6 +119,16 @@
   "A set of attrs that corresponds to gradient data type"
   (sm/keys schema:gradient))
 
+(defn empty-gradient?
+  "Returns true for an explicitly empty gradient, not a malformed gradient
+  map that is missing the stops attribute."
+  [gradient]
+  (or (nil? gradient)
+      (and (map? gradient)
+           (or (empty? gradient)
+               (let [stops (:stops gradient)]
+                 (and (vector? stops) (empty? stops)))))))
+
 (def schema:gradient-color
   [:map {:title "GradientColorAttrs"}
    [:gradient schema:gradient]])
@@ -535,9 +545,10 @@
                      (if (= max norm-g)
                        (+ 120 (* 60 (/ (- norm-b norm-r) (- max min))))
                        (+ 240 (* 60 (/ (- norm-r norm-g) (- max min)))))))
-        s      (if (and (> l 0) (<= l 0.5))
-                 (/ (- max min) (* 2 l))
-                 (/ (- max min) (- 2 (* 2 l))))]
+        s      (cond
+                 (= max min) 0
+                 (<= l 0.5) (/ (- max min) (* 2 l))
+                 :else (/ (- max min) (- 2 (* 2 l))))]
     [(mod (+ h 360) 360) s l]))
 
 (defn hex->hsv

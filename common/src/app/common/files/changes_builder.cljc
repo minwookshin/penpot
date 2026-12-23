@@ -18,10 +18,12 @@
    [app.common.math :as mth]
    [app.common.schema :as sm]
    [app.common.types.component :as ctk]
+   [app.common.types.components-list :as ctkl]
    [app.common.types.file :as ctf]
    [app.common.types.path :as path]
    [app.common.types.shape :as cts]
    [app.common.types.shape.layout :as ctl]
+   [app.common.types.token-values :as cttv]
    [app.common.types.tokens-lib :as ctob]
    [app.common.types.tokens-status :as ctos]
    [app.common.uuid :as uuid]
@@ -55,6 +57,10 @@
    {:redo-changes []
     :undo-changes '()
     :origin origin}))
+
+(defn empty-changes?
+  [changes]
+  (empty? (:redo-changes changes)))
 
 (defn set-save-undo?
   [changes save-undo?]
@@ -187,12 +193,15 @@
   (assert (check-changes changes)
           "expected valid changes")
 
-  (if-let [file-data (::file-data (meta changes))]
+  (if-let [file-data (and (not (::skip-local? (meta changes)))
+                          (::file-data (meta changes)))]
     (let [library-data  (::library-data (meta changes))
           index         (::applied-changes-count (meta changes))
           redo-changes  (:redo-changes changes)
           new-changes   (if (< index (count redo-changes))
                           (->> (subvec (:redo-changes changes) index)
+                               ;; Validation only makes sense on the real file data
+                               (cfc/skip-validate-changes)
                                (map #(-> %
                                          (assoc :page-id uuid/zero)
                                          (dissoc :component-id))))
@@ -205,6 +214,11 @@
                  ::library-data new-library-data
                  ::applied-changes-count (count redo-changes)))
     changes))
+
+(defn skip-local
+  "Stop applying changes to the builder objects."
+  [changes skip?]
+  (vary-meta changes assoc ::skip-local? skip?))
 
 (defn- without-changes-local
   "Append changes through `f` without applying them to the mounted page's
@@ -230,7 +244,7 @@
       (apply-changes-local)))
 
 (defn add-page
-  [changes id page]
+  [changes {:keys [id] :as page}]
   (-> changes
       (update :redo-changes conj {:type :add-page :id id :page page})
       (update :undo-changes conj {:type :del-page :id id})
@@ -242,7 +256,7 @@
    (let [page (::page (meta changes))]
      (mod-page changes page options)))
 
-  ([changes page {:keys [name background pixel-grid-color pixel-grid-opacity]}]
+  ([changes page {:keys [name background pixel-grid-color pixel-grid-opacity] :as options}]
    (let [change {:type :mod-page :id (:id page)}
          redo   (cond-> change
                   (some? name)
@@ -250,6 +264,9 @@
 
                   (some? background)
                   (assoc :background background)
+
+                  (contains? options :background-token)
+                  (assoc :background-token (:background-token options))
 
                   (some? pixel-grid-color)
                   (assoc :pixel-grid-color pixel-grid-color)
@@ -263,6 +280,9 @@
 
                   (some? background)
                   (assoc :background (:background page))
+
+                  (contains? options :background-token)
+                  (assoc :background-token (:background-token page))
 
                   (some? pixel-grid-color)
                   (assoc :pixel-grid-color (:pixel-grid-color page))
@@ -511,7 +531,10 @@
 
          mk-undo-change
          (fn [undo-changes shape]
-           (let [prev-sibling (cfh/get-prev-sibling objects (:id shape))]
+           ;; Use the shape as it is in the objects, as the sibling lookup
+           ;; does: the given map may predate earlier moves in these changes
+           (let [shape        (get objects (:id shape) shape)
+                 prev-sibling (cfh/get-prev-sibling objects (:id shape))]
              (conj undo-changes
                    (cond-> {:type :mov-objects
                             :page-id (::page-id (meta changes))
@@ -555,14 +578,30 @@
       (let [attrs (or attrs (d/concat-set (keys object) (keys new-obj)))]
         (filter (partial changed? object new-obj) attrs)))))
 
+(defn- changed-keys
+  "Keys of `new` whose value is not the same object as in `old`, and keys of
+  `old` that `new` lacks: the attributes that may have changed."
+  [old new]
+  (let [changed (reduce-kv (fn [acc k v]
+                             (if (identical? v (get old k ::none))
+                               acc
+                               (conj acc k)))
+                           []
+                           new)]
+    (reduce-kv (fn [acc k _]
+                 (if (contains? new k) acc (conj acc k)))
+               changed
+               old)))
+
 (defn update-shapes
   "Calculate the changes and undos to be done when a function is applied to a
   single object"
   ([changes ids update-fn]
    (update-shapes changes ids update-fn nil))
 
-  ([changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects?]
-                           :or {ignore-geometry? false ignore-touched false with-objects? false}}]
+  ([changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects? derived?]
+                           :or {ignore-geometry? false ignore-touched false with-objects? false
+                                derived? false}}]
    (assert-container-id! changes)
    (assert-objects! changes)
    (let [page-id      (::page-id (meta changes))
@@ -577,31 +616,59 @@
              (if-let [attr (first attrs)]
                (let [old-val (get old attr)
                      new-val (get new attr)
-                     changed? (not= old-val new-val)
+                     changed? (not= old-val new-val)]
+                 (cond
+                   (not changed?)
+                   (recur rops uops (rest attrs))
 
-                     rops
-                     (cond-> rops
-                       changed?
-                       (conj  {:type :set :attr attr :val new-val
-                               :ignore-geometry ignore-geometry?
-                               :ignore-touched ignore-touched}))
+                   ;; The token values are set one by one, so concurrent
+                   ;; changes of different attributes don't overwrite them
+                   (= attr :token-values)
+                   (recur (conj rops {:type :set-token-values
+                                      :values (cttv/values-diff old-val new-val)})
+                          (conj uops {:type :set-token-values
+                                      :values (cttv/values-diff new-val old-val)})
+                          (rest attrs))
 
-                     uops
-                     (cond-> uops
-                       changed?
-                       (conj  {:type :set :attr attr :val old-val
-                               :ignore-touched true}))]
-
-                 (recur rops uops (rest attrs)))
+                   :else
+                   (recur (conj rops (cond-> {:type :set :attr attr :val new-val
+                                              :ignore-geometry ignore-geometry?
+                                              :ignore-touched ignore-touched}
+                                       derived? (assoc :derived true)))
+                          (conj uops (cond-> {:type :set :attr attr :val old-val
+                                              :ignore-touched true}
+                                       derived? (assoc :derived true)))
+                          (rest attrs))))
                [rops uops])))
 
+         ;; Apply :set operations without touched flags to the objects directly
+         direct? #?(:clj false
+                    :cljs (and ignore-touched
+                               (= (::applied-changes-count (meta changes))
+                                  (count (:redo-changes changes)))))
+
+         apply-operations
+         (fn [shape operations]
+           (cttv/update-after-operations
+            shape
+            (if (every? #(= :set (:type %)) operations)
+              (cts/set-attrs shape (map (juxt :attr :val) operations))
+              (reduce (fn [shape {:keys [type attr val values]}]
+                        (cond
+                          (= type :set-token-values) (cttv/set-values shape values)
+                          (nil? val) (dissoc shape attr)
+                          :else (assoc shape attr val)))
+                      shape
+                      operations))
+            operations))
+
          update-shape
-         (fn [changes id]
+         (fn [[changes local-objects] id]
            (let [old-obj (get objects id)
                  new-obj (if with-objects? (update-fn old-obj objects) (update-fn old-obj))]
              (if (= old-obj new-obj)
-               changes
-               (let [[rops uops] (-> (or attrs (d/concat-set (keys old-obj) (keys new-obj)))
+               [changes local-objects]
+               (let [[rops uops] (-> (or attrs (changed-keys old-obj new-obj))
                                      (generate-operations old-obj new-obj))
 
                      uops        (cond-> uops
@@ -615,15 +682,26 @@
                                    (some? component-id)
                                    (assoc :component-id component-id))]
 
-                 (cond-> changes
-                   (seq rops)
-                   (update :redo-changes conj (assoc change :operations rops))
+                 [(cond-> changes
+                    (seq rops)
+                    (update :redo-changes conj (assoc change :operations rops))
 
-                   (seq uops)
-                   (update :undo-changes conj (assoc change :operations (vec uops))))))))]
+                    (seq uops)
+                    (update :undo-changes conj (assoc change :operations (vec uops))))
 
-     (-> (reduce update-shape changes ids)
-         (apply-changes-local)))))
+                  (cond-> local-objects
+                    ;; Applying the changes skips a missing shape too
+                    (and direct? (some? old-obj) (seq rops))
+                    (assoc id (apply-operations old-obj rops)))]))))
+
+         [changes local-objects] (reduce update-shape [changes objects] ids)]
+
+     (if direct?
+       (vary-meta changes
+                  #(-> %
+                       (assoc-in [::file-data :pages-index uuid/zero :objects] local-objects)
+                       (assoc ::applied-changes-count (count (:redo-changes changes)))))
+       (apply-changes-local changes)))))
 
 (defn- add-remove-objects-changes
   [changes page-id objects ids {:keys [ignore-touched allow-altering-copies]
@@ -688,14 +766,31 @@
        (apply-changes-local))))
 
 ;; FIXME: PERFORMANCE
+(defn- ids-with-parents
+  "`ids` and all their parents, each one once. The walk up from an id stops
+  at the first parent already found."
+  [objects ids]
+  (persistent!
+   (reduce (fn [found id]
+             (loop [found found id id]
+               (if (or (nil? id) (contains? found id))
+                 found
+                 (let [parent-id (cfh/get-parent-id objects id)]
+                   (recur (conj! found id)
+                          (when (not= parent-id id) parent-id))))))
+           (transient #{})
+           ids)))
+
 (defn- add-resize-parents-changes
-  [changes page-id objects ids]
-  (let [xform   (comp
-                 (mapcat #(cons % (cfh/get-parent-ids objects %)))
-                 (map (d/getf objects))
-                 (filter #(contains? #{:group :bool} (:type %)))
-                 (distinct))
-        all-parents (sequence xform ids)
+  [changes page-id objects ids moved-bool-ids]
+  (let [;; Deepest first, so each parent is resized after the parents inside it
+        all-parents (->> (ids-with-parents objects ids)
+                         (keep (fn [id]
+                                 (let [shape (get objects id)]
+                                   (when (contains? #{:group :bool} (:type shape))
+                                     [(count (cfh/get-parent-ids objects id)) shape]))))
+                         (sort-by first >)
+                         (map second))
 
         generate-operation
         (fn [operations attr old new]
@@ -720,8 +815,8 @@
             (if equal?
               operations
               (-> operations
-                  (update :rops conj {:type :set :attr attr :val new-val :ignore-touched true})
-                  (update :uops conj {:type :set :attr attr :val old-val :ignore-touched true})))))
+                  (update :rops conj {:type :set :attr attr :val new-val :ignore-touched true :derived true})
+                  (update :uops conj {:type :set :attr attr :val old-val :ignore-touched true :derived true})))))
 
         resize-parent
         (fn [[changes objects] parent]
@@ -729,6 +824,10 @@
                 resized-parent (cond
                                  (empty? children) ;; a parent with no children will be deleted,
                                  nil               ;; so it does not need resize
+
+                                 ;; Its content already moved with its children
+                                 (contains? moved-bool-ids (:id parent))
+                                 nil
 
                                  (cfh/bool-shape? parent)
                                  (path/update-bool-shape parent objects)
@@ -762,14 +861,20 @@
     (first (reduce resize-parent [changes objects] all-parents))))
 
 (defn resize-parents
-  [changes ids]
-  (assert-page-id! changes)
-  (assert-objects! changes)
-  (-> changes
-      (add-resize-parents-changes (::page-id (meta changes))
-                                  (lookup-objects changes)
-                                  ids)
-      (apply-changes-local)))
+  "Resize the groups and booleans that hold `ids` to their children. The
+  booleans in `moved-bool-ids` moved together with all their children, so
+  their content is kept as it is."
+  ([changes ids]
+   (resize-parents changes ids nil))
+  ([changes ids moved-bool-ids]
+   (assert-page-id! changes)
+   (assert-objects! changes)
+   (-> changes
+       (add-resize-parents-changes (::page-id (meta changes))
+                                   (lookup-objects changes)
+                                   ids
+                                   (or moved-bool-ids #{}))
+       (apply-changes-local))))
 
 ;; Library changes
 
@@ -917,8 +1022,33 @@
 
          (apply-changes-local {:apply-to-library? apply-changes-local-library?})))))
 
+(defn- optional-fields-change
+  "The `:annotation`, `:variant-id`, `:variant-properties` and `:removed-attrs`
+   entries of a `:mod-component` change that takes `from` to `to`. A field is
+   present when `to` has a value for it. `:removed-attrs` names the fields that
+   only `from` has, and is empty when nothing is removed."
+  [from to]
+  (let [field (fn [component k]
+                (cond-> (get component k)
+                  (= k :variant-properties) not-empty))]
+    (reduce (fn [result k]
+              (let [value (field to k)]
+                (cond
+                  (some? value)          (assoc result k value)
+                  (some? (field from k)) (update result :removed-attrs conj k)
+                  :else                  result)))
+            {:removed-attrs []}
+            ctkl/removable-attrs)))
+
 (defn update-component
-  [changes id update-fn & {:keys [apply-changes-local-library?]}]
+  "Update a component record.
+
+   By default the change carries only component metadata. Shapes stored inside
+   the component (deleted components keep them in `:objects`) travel as
+   `:mod-obj` changes scoped with `:component-id`, which is what the component
+   sync emits. Pass `:objects? true` to put the whole `:objects` map in the
+   change: it replaces the stored shapes, or drops them when the map is nil."
+  [changes id update-fn & {:keys [apply-changes-local-library? objects?]}]
   (assert-library! changes)
   (let [library-data   (::library-data (meta changes))
         prev-component (get-in library-data [:components id])
@@ -931,35 +1061,44 @@
                                               :path (:path new-component)
                                               :main-instance-id (:main-instance-id new-component)
                                               :main-instance-page (:main-instance-page new-component)
-                                              :annotation (:annotation new-component)
-                                              :objects (:objects new-component) ;; for deleted components
                                               :modified-at (:modified-at new-component)}
-                                       (some? (:variant-id new-component))
-                                       (assoc :variant-id (:variant-id new-component))
-                                       (nil? (:variant-id new-component))
-                                       (dissoc :variant-id)
-                                       (seq (:variant-properties new-component))
-                                       (assoc :variant-properties (:variant-properties new-component))
-                                       (not (seq (:variant-properties new-component)))
-                                       (dissoc :variant-properties)))
+
+                                       objects? (assoc :objects (:objects new-component))
+
+                                       :always
+                                       (into (optional-fields-change prev-component new-component))))
           (update :undo-changes conj (cond-> {:type :mod-component
                                               :id id
                                               :name (:name prev-component)
                                               :path (:path prev-component)
                                               :main-instance-id (:main-instance-id prev-component)
-                                              :main-instance-page (:main-instance-page prev-component)
-                                              :annotation (:annotation prev-component)
-                                              :objects (:objects prev-component)}
-                                       (some? (:variant-id prev-component))
-                                       (assoc :variant-id (:variant-id prev-component))
-                                       (nil? (:variant-id prev-component))
-                                       (dissoc :variant-id)
-                                       (seq (:variant-properties prev-component))
-                                       (assoc :variant-properties (:variant-properties prev-component))
-                                       (not (seq (:variant-properties prev-component)))
-                                       (dissoc :variant-properties)))
+                                              :main-instance-page (:main-instance-page prev-component)}
+
+                                       objects? (assoc :objects (:objects prev-component))
+
+                                       :always
+                                       (into (optional-fields-change new-component prev-component))))
           (cond-> apply-changes-local-library?
             (apply-changes-local {:apply-to-library? true})))
+      changes)))
+
+(defn touch-component
+  "Set the `:modified-at` of a component. `:only-modified-at` makes the change
+   apply nothing else, so a stale copy of the component cannot overwrite data
+   that another session changed. The change still carries the annotation and
+   variant data of the component, because a client or server that does not know
+   `:only-modified-at` removes the ones that are absent.
+   It emits nothing when the library data has no such component."
+  [changes id modified-at]
+  (assert-library! changes)
+  (let [library-data (::library-data (meta changes))]
+    (if-let [component (get-in library-data [:components id])]
+      (update changes :redo-changes conj
+              (into {:type :mod-component
+                     :id id
+                     :modified-at modified-at
+                     :only-modified-at true}
+                    (optional-fields-change component component)))
       changes)))
 
 (defn delete-component
@@ -1070,6 +1209,24 @@
          (update :redo-changes conj {:type :set-tokens-status :theme-ids theme-ids :set-ids set-ids})
          (update :undo-changes conj {:type :set-tokens-status :theme-ids prev-theme-ids :set-ids prev-set-ids})
          (apply-changes-local)))))
+
+(defn set-own-tokens-status
+  "Keep aside the tokens status of the file's own tokens-lib, or remove it
+   when `tokens-status` is nil."
+  [changes tokens-status]
+  (assert-library! changes)
+  (assert (or (ctos/tokens-status? tokens-status)
+              (nil? tokens-status)))
+  (let [library-data       (::library-data (meta changes))
+        prev-tokens-status (cfo/get-own-tokens-status library-data)
+        ->change           (fn [tokens-status]
+                             {:type :set-own-tokens-status
+                              :theme-ids (some-> tokens-status ctos/get-active-theme-ids)
+                              :set-ids (some-> tokens-status ctos/get-active-set-ids)})]
+    (-> changes
+        (update :redo-changes conj (->change tokens-status))
+        (update :undo-changes conj (->change prev-tokens-status))
+        (apply-changes-local))))
 
 (defn rename-token-set-group
   [changes set-group-path set-group-fname]
@@ -1210,20 +1367,42 @@
 
 (defn get-library-data
   [changes]
+  (assert-library! changes)
   (::library-data (meta changes)))
 
 (defn get-objects
   [changes]
+  (assert-objects! changes)
   (dm/get-in (::file-data (meta changes)) [:pages-index uuid/zero :objects]))
 
 (defn get-page
   [changes]
+  (assert-page! changes)
   (::page (meta changes)))
 
 (defn get-page-id
   [changes]
+  (assert-page-id! changes)
   (::page-id (meta changes)))
 
+;; The getters above assert that their context has been given. Use these
+;; predicates when a caller has a fallback for a missing context.
+
+(defn has-library-data?
+  [changes]
+  (contains? (meta changes) ::library-data))
+
+(defn has-objects?
+  [changes]
+  (contains? (meta changes) ::file-data))
+
+(defn has-page?
+  [changes]
+  (contains? (meta changes) ::page))
+
+(defn has-page-id?
+  [changes]
+  (contains? (meta changes) ::page-id))
 
 (defn set-text-content
   [changes id content prev-content]
@@ -1245,3 +1424,12 @@
     (-> changes
         (update :redo-changes conj redo-change)
         (update :undo-changes conj undo-change))))
+
+;; Validate Shapes
+
+(defn validate-shapes
+  [changes page-id shape-ids context]
+  (update changes :redo-changes conj {:type :validate-shapes
+                                      :page-id page-id
+                                      :shape-ids (vec shape-ids)
+                                      :context context}))

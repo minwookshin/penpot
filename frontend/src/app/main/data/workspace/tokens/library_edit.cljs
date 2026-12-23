@@ -7,6 +7,7 @@
 (ns app.main.data.workspace.tokens.library-edit
   (:require
    [app.common.data.macros :as dm]
+   [app.common.exceptions :as ex]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.files.tokens :as cfo]
@@ -47,6 +48,28 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Helpers
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defn editable-tokens-status?
+  "True when file-id is the current file. Its activation status is editable
+   even when its tokens come from an external source."
+  [state file-id]
+  (= file-id (:current-file-id state)))
+
+(defn editable-tokens?
+  "True when file-id is the current file and uses its own tokens source.
+   Use this predicate when the file may be a connected library."
+  [state file-id]
+  (and (editable-tokens-status? state file-id)
+       (cfo/editable-tokens? (dsh/lookup-file-data state file-id))))
+
+(defn- check-editable-tokens!
+  "Throws when the tokens of the current file come from an external library,
+   so they can't be modified from this file."
+  [state]
+  (when-not (editable-tokens? state (:current-file-id state))
+    (ex/raise :type :assertion
+              :code :tokens-not-editable
+              :hint "cannot modify the tokens of an external library")))
 
 ;; TODO HYMA: Copied over from workspace.cljs
 (defn update-shape
@@ -165,6 +188,49 @@
                   [:workspace-tokens :unfolded-token-types]
                   (make-unfolded-token-types-state file-id set-id #{}))))))
 
+(defn- get-token-types-by-set
+  "Returns a map of set id to the token types present on that set of `lib`."
+  [lib]
+  (reduce (fn [result token-set]
+            (let [set-id (ctob/get-id token-set)
+                  types  (into #{} (map :type) (vals (ctob/get-tokens lib set-id)))]
+              (cond-> result
+                (seq types) (assoc set-id types))))
+          {}
+          (ctob/get-sets lib)))
+
+(defn- unfold-token-types-in-storage
+  [file-id types-by-set]
+  (swap! storage/user update :app.main.ui.workspace.tokens/unfolded-token-types
+         (fn [stored]
+           (reduce-kv (fn [stored set-id types]
+                        (update-in stored [file-id set-id]
+                                   #(-> (set %) (into types) (vec))))
+                      stored
+                      types-by-set))))
+
+(defn unfold-token-types
+  "Unfolds all the token types present on every set of `lib`, keeping the ones
+  already unfolded. The token sections restore their fold state from the storage
+  on mount and on set selection, so it also needs to be persisted there."
+  [lib]
+  (ptk/reify ::unfold-token-types
+    ptk/UpdateEvent
+    (update [_ state]
+      (let [file-id  (:current-file-id state)
+            selected (get-in state [:workspace-tokens :selected-token-set-id])
+            ;; The panel keeps the selected set if it is part of the imported
+            ;; library, and falls back to its first set otherwise.
+            set-id   (or (some->> selected (ctob/get-set lib) (ctob/get-id))
+                         (some->> (ctob/get-sets lib) (first) (ctob/get-id)))]
+        (unfold-token-types-in-storage file-id (get-token-types-by-set lib))
+        (cond-> state
+          (some? set-id)
+          (assoc-in [:workspace-tokens :unfolded-token-types]
+                    (make-unfolded-token-types-state
+                     file-id set-id
+                     (get-unfolded-token-types-from-storage file-id set-id))))))))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; TOKENS TREE - Toggle tree nodes
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -225,6 +291,7 @@
     (ptk/reify ::create-token-theme
       ptk/WatchEvent
       (watch [it state _]
+        (check-editable-tokens! state)
         (let [data       (dsh/lookup-file-data state)
               tokens-lib (dsh/lookup-tokens-lib state)]
           (if (and tokens-lib (ctob/get-theme tokens-lib (ctob/get-id token-theme)))
@@ -243,6 +310,7 @@
   (ptk/reify ::update-token-theme
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data       (dsh/lookup-file-data state)
             tokens-lib (dsh/lookup-tokens-lib state)]
         (if (and (not= id (ctob/get-id token-theme))
@@ -254,7 +322,7 @@
           (let [changes (-> (pcb/empty-changes it)
                             (pcb/with-library-data data)
                             (clo/generate-update-token-theme token-theme))]
-            (rx/of (dch/commit-changes changes))))))))
+            (rx/of (dwtp/commit-token-changes changes))))))))
 
 (defn set-token-theme-active
   [id active?]
@@ -270,8 +338,7 @@
                               (pcb/with-library-data data)
                               (clo/generate-set-theme-status tokens-status tokens-lib id active?))]
 
-        (rx/of (dch/commit-changes changes)
-               (dwtp/propagate-workspace-tokens))))))
+        (rx/of (dwtp/commit-token-changes changes))))))
 
 (defn toggle-token-theme-active
   [id]
@@ -279,15 +346,14 @@
   (ptk/reify ::toggle-token-theme-active
     ptk/WatchEvent
     (watch [it state _]
-      (let [data          (dsh/lookup-tokens-source-data state)
+      (let [data          (dsh/lookup-file-data state)
             tokens-status (dsh/lookup-tokens-status state)
             tokens-lib    (dsh/lookup-tokens-lib state)
             changes       (-> (pcb/empty-changes it)
                               (pcb/with-library-data data)
                               (clo/generate-toggle-theme tokens-status tokens-lib id))]
         (rx/of
-         (dch/commit-changes changes)
-         (dwtp/propagate-workspace-tokens))))))
+         (dwtp/commit-token-changes changes))))))
 
 (defn delete-token-theme
   [id]
@@ -295,13 +361,13 @@
   (ptk/reify ::delete-token-theme
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             changes (-> (pcb/empty-changes it)
                         (pcb/with-library-data data)
                         (pcb/set-token-theme id nil))]
         (rx/of
-         (dch/commit-changes changes)
-         (dwtp/propagate-workspace-tokens))))))
+         (dwtp/commit-token-changes changes))))))
 
 (defn create-token-set
   [token-set]
@@ -309,6 +375,7 @@
   (ptk/reify ::create-token-set
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             changes (-> (pcb/empty-changes it)
                         (pcb/with-library-data data)
@@ -323,22 +390,24 @@
   (ptk/reify ::update-token-set
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             changes (-> (pcb/empty-changes it)
                         (pcb/with-library-data data)
                         (pcb/rename-token-set (ctob/get-id token-set) new-name))]
         (rx/of (set-selected-token-set-id (ctob/get-id token-set))
-               (dch/commit-changes changes))))))
+               (dwtp/commit-token-changes changes))))))
 
 (defn rename-token-set-group
   [set-group-path set-group-fname]
   (ptk/reify ::rename-token-set-group
     ptk/WatchEvent
-    (watch [it _state _]
+    (watch [it state _]
+      (check-editable-tokens! state)
       (let [changes (-> (pcb/empty-changes it)
                         (pcb/rename-token-set-group set-group-path set-group-fname))]
         (rx/of
-         (dch/commit-changes changes))))))
+         (dwtp/commit-token-changes changes))))))
 
 (defn duplicate-token-set
   ([id]
@@ -347,6 +416,7 @@
    (ptk/reify ::duplicate-token-set
      ptk/WatchEvent
      (watch [it state _]
+       (check-editable-tokens! state)
        (let [data       (dsh/lookup-file-data state)
              tokens-lib (dsh/lookup-tokens-lib state)
              suffix     (tr "workspace.tokens.duplicate-suffix")]
@@ -374,8 +444,7 @@
                               (pcb/with-library-data data)
                               (clo/generate-set-enabled-token-set tokens-status tokens-lib id enabled?))]
 
-        (rx/of (dch/commit-changes changes)
-               (dwtp/propagate-workspace-tokens))))))
+        (rx/of (dwtp/commit-token-changes changes))))))
 
 (defn toggle-token-set
   [id]
@@ -391,8 +460,7 @@
                               (clo/generate-toggle-token-set tokens-status tokens-lib id))]
 
         (rx/of
-         (dch/commit-changes changes)
-         (dwtp/propagate-workspace-tokens))))))
+         (dwtp/commit-token-changes changes))))))
 
 (defn toggle-token-set-group
   [group-path]
@@ -407,22 +475,22 @@
                               (clo/generate-toggle-token-set-group tokens-status tokens-lib group-path))]
 
         (rx/of
-         (dch/commit-changes changes)
-         (dwtp/propagate-workspace-tokens))))))
+         (dwtp/commit-token-changes changes))))))
 
 (defn import-tokens-lib
   [lib]
   (ptk/reify ::import-tokens-lib
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             status  (cfo/make-tokens-status-from-lib lib)
             changes (-> (pcb/empty-changes it)
                         (pcb/with-library-data data)
                         (pcb/set-tokens-lib lib)
                         (pcb/set-tokens-status status))]
-        (rx/of (dch/commit-changes changes)
-               (dwtp/propagate-workspace-tokens))))))
+        (rx/of (dwtp/commit-token-changes changes)
+               (unfold-token-types lib))))))
 
 (defn set-tokens-source
   [library-id]
@@ -435,31 +503,31 @@
                         (pcb/with-library-data data)
                         (clo/generate-set-tokens-source library)
                         (pcb/set-tokens-source library-id))]
-        (rx/of (dch/commit-changes changes))))))
+        (rx/of (dwtp/commit-token-changes changes))))))
 
 (defn delete-token-set
   [id]
   (ptk/reify ::delete-token-set
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             changes (-> (pcb/empty-changes it)
                         (pcb/with-library-data data)
                         (pcb/set-token-set id nil))]
-        (rx/of (dch/commit-changes changes)
-               (dwtp/propagate-workspace-tokens))))))
+        (rx/of (dwtp/commit-token-changes changes))))))
 
 (defn delete-token-set-group
   [path]
   (ptk/reify ::delete-token-set-group
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             changes (-> (pcb/empty-changes it)
                         (pcb/with-library-data data)
                         (clo/generate-delete-token-set-group (dsh/lookup-tokens-lib state) path))]
-        (rx/of (dch/commit-changes changes)
-               (dwtp/propagate-workspace-tokens))))))
+        (rx/of (dwtp/commit-token-changes changes))))))
 
 (defn drop-error
   [{:keys [error to-path]}]
@@ -484,11 +552,11 @@
   (ptk/reify ::drop-token-set-group
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (try
         (when-let [changes (clo/generate-move-token-set-group (pcb/empty-changes it) (dsh/lookup-tokens-lib state) drop-opts)]
           (rx/of
-           (dch/commit-changes changes)
-           (dwtp/propagate-workspace-tokens)))
+           (dwtp/commit-token-changes changes)))
         (catch :default e
           (rx/of
            (drop-error (ex-data e))))))))
@@ -500,12 +568,12 @@
   (ptk/reify ::drop-token-set
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (try
         (let [tokens-lib (dsh/lookup-tokens-lib state)
               changes    (-> (pcb/empty-changes it)
                              (clo/generate-move-token-set tokens-lib params))]
-          (rx/of (dch/commit-changes changes)
-                 (dwtp/propagate-workspace-tokens)))
+          (rx/of (dwtp/commit-token-changes changes)))
         (catch :default cause
           (rx/of (drop-error (ex-data cause))))))))
 
@@ -515,6 +583,7 @@
   (ptk/reify ::create-token-and-set
     ptk/WatchEvent
     (watch [_ state _]
+      (check-editable-tokens! state)
       (let [data
             (dsh/lookup-file-data state)
 
@@ -541,7 +610,7 @@
                                      hidden-theme)
                 (pcb/set-tokens-status token-status))]
 
-        (rx/of (dch/commit-changes changes)
+        (rx/of (dwtp/commit-token-changes changes)
                (set-selected-token-set-id (ctob/get-id token-set)))))))
 
 (defn create-token
@@ -550,6 +619,7 @@
    (ptk/reify ::create-token
      ptk/WatchEvent
      (watch [it state _]
+       (check-editable-tokens! state)
        (if-let [token-set (if set-id
                             (lookup-token-set state set-id)
                             (lookup-token-set state))]
@@ -561,7 +631,7 @@
                                           (:id token)
                                           token))]
 
-           (rx/of (dch/commit-changes changes)
+           (rx/of (dwtp/commit-token-changes changes)
                   (ev/event (-> {::ev/name "create-token" :type token-type}
                                 (merge (meta it))))))
 
@@ -577,6 +647,7 @@
   (ptk/reify ::bulk-create-tokens
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [token-set (lookup-token-set state set-id)
             data    (dsh/lookup-file-data state)
             changes (reduce (fn [changes token-id]
@@ -595,17 +666,20 @@
                                 (pcb/with-library-data data))
                             token-ids)]
         (rx/of
-         (dch/commit-changes changes)
+         (dwtp/commit-token-changes changes)
          (ptk/data-event ::ev/event {::ev/name "bulk-create-tokens" :type type}))))))
 
 (defn update-token
+  "Change the token `id` of the set `set-id` (the selected one when nil)
+  with `params`. Its commits take `undo-group` when given."
   ([id params] (update-token nil id params))
-  ([set-id id params]
+  ([set-id id params & {:keys [undo-group]}]
    (assert (uuid? id) "expected uuid for `id`")
 
    (ptk/reify ::update-token
      ptk/WatchEvent
      (watch [it state _]
+       (check-editable-tokens! state)
        (let [token-set (if set-id
                          (lookup-token-set state set-id)
                          (lookup-token-set state))
@@ -621,9 +695,10 @@
                                (pcb/with-library-data data)
                                (pcb/set-token (ctob/get-id token-set)
                                               id
-                                              token'))]
+                                              token')
+                               (cond-> (some? undo-group) (assoc :undo-group undo-group)))]
              (toggle-token-path (str (name token-type) "." (:name token)))
-             (rx/of (dch/commit-changes changes)
+             (rx/of (dwtp/commit-token-changes changes)
                     (ev/event (-> {::ev/name "edit-token" :type token-type}
                                   (merge (meta it))))))))))))
 
@@ -634,6 +709,7 @@
   (ptk/reify ::bulk-update-tokens
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [token-set (if set-id
                         (lookup-token-set state set-id)
                         (lookup-token-set state))
@@ -654,7 +730,27 @@
             changes (cond-> changes (some? undo-group) (assoc :undo-group undo-group))]
         (toggle-token-path (str (name type) "." old-path))
         (toggle-token-path (str (name type) "." new-path))
-        (rx/of (dch/commit-changes changes)
+        (rx/of (dwtp/commit-token-changes changes)
+               (ptk/data-event ::ev/event {::ev/name "bulk-update-tokens" :type type}))))))
+
+(defn rename-token-group
+  "Renames the group `node` of tokens of `type` in the set to `new-name`.
+  With `update-references`, the shapes that use the tokens follow, and
+  the tokens of the sets of `scope` (see `cfo/rename-scope`)."
+  [set-id type node new-name & {:keys [update-references scope]}]
+  (dm/assert! (uuid? set-id))
+  (ptk/reify ::rename-token-group
+    ptk/WatchEvent
+    (watch [it state _]
+      (check-editable-tokens! state)
+      (let [data    (dsh/lookup-file-data state)
+            tokens  (ctob/get-tokens (dsh/lookup-tokens-lib state) set-id)
+            renames (ctob/token-group-renames tokens type node new-name)
+            changes (-> (pcb/empty-changes it)
+                        (pcb/with-library-data data)
+                        (clo/generate-rename-tokens set-id renames {:update-references update-references
+                                                                    :scope scope}))]
+        (rx/of (dwtp/commit-token-changes changes)
                (ptk/data-event ::ev/event {::ev/name "bulk-update-tokens" :type type}))))))
 
 (defn delete-token
@@ -664,6 +760,7 @@
   (ptk/reify ::delete-token
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             tokens-lib (dsh/lookup-tokens-lib state)
             token-set (if set-id
@@ -676,7 +773,7 @@
                 changes (-> (pcb/empty-changes it)
                             (pcb/with-library-data data)
                             (pcb/set-token set-id token-id nil))]
-            (rx/of (dch/commit-changes changes)
+            (rx/of (dwtp/commit-token-changes changes)
                    (ev/event (-> {::ev/name "delete-token" :type token-type}
                                  (merge (meta it)))))))))))
 
@@ -687,13 +784,14 @@
   (ptk/reify ::bulk-delete-tokens
     ptk/WatchEvent
     (watch [it state _]
+      (check-editable-tokens! state)
       (let [data    (dsh/lookup-file-data state)
             changes (reduce (fn [changes token-id]
                               (pcb/set-token changes set-id token-id nil))
                             (-> (pcb/empty-changes it)
                                 (pcb/with-library-data data))
                             token-ids)]
-        (rx/of (dch/commit-changes changes)
+        (rx/of (dwtp/commit-token-changes changes)
                (ev/event {::ev/name "delete-token-node"}))))))
 
 (defn duplicate-token
@@ -702,6 +800,7 @@
   (ptk/reify ::duplicate-token
     ptk/WatchEvent
     (watch [_ state _]
+      (check-editable-tokens! state)
       (when-let [token-set (lookup-token-set state)]
         (when-let [tokens-lib (dsh/lookup-tokens-lib state)]
           (when-let [token (ctob/get-token tokens-lib

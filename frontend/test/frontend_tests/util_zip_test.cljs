@@ -7,10 +7,7 @@
 (ns frontend-tests.util-zip-test
   (:require
    [app.util.zip :as-alias uz]
-   [app.worker.import :as worker.import]
-   [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
-   [frontend-tests.helpers.mock :as mock]
    [promesa.core :as p]))
 
 (t/deftest read-as-text-nil-entry-raises-typed-error
@@ -18,27 +15,24 @@
     (t/is (thrown-with-msg? js/Error #"nil"
                             (app.util.zip/read-as-text nil)))))
 
-(t/deftest read-zip-manifest-missing-throws-validation-error
-  (t/async
-    done
-    (t/testing "read-zip-manifest rejects ZIPs without manifest.json"
-      (mock/with-mocks
-        {app.util.zip/get-entry (mock/stub (fn [_ _] (p/resolved nil)))}
-        (fn [done']
-          (->> (worker.import/read-zip-manifest #js {})
-               (rx/subs!
-                (fn [_]
-                  (t/is false "expected validation error to be thrown")
-                  (done'))
-                (fn [err]
-                  (let [data (ex-data err)]
-                    (t/is (= :invalid-penpot-file (:code data))
-                          "missing manifest.json raises typed :invalid-penpot-file error")
-                    (t/is (string? (:hint data))
-                          "missing manifest.json error carries a :hint")
-                    (t/is (re-find #"manifest\.json" (:hint data))
-                          "missing manifest.json :hint mentions manifest.json")
-                    (t/is (nil? (re-find #"getData" (:hint data)))
-                          "missing manifest.json :hint does not leak the raw TypeError text")
-                    (done'))))))
-        done))))
+(t/deftest writer-does-not-write-the-extended-timestamp-extra-field
+  (t/async done
+    (let [writer (-> (app.util.zip/bytes-writer)
+                     (app.util.zip/writer))]
+      (-> (p/then (app.util.zip/add writer "sample.txt" "sample")
+                  (fn [_]
+                    (app.util.zip/close writer)))
+          (p/then (fn [bytes]
+                    (let [view (js/DataView. (.-buffer bytes)
+                                             (.-byteOffset bytes)
+                                             (.-byteLength bytes))]
+                      ;; Local file header: signature in 0..3, extra-field
+                      ;; length in 28..29.
+                      (t/is (= 0x04034b50 (.getUint32 view 0 true))
+                            "the entry starts with a local file header")
+                      (t/is (= 0 (.getUint16 view 28 true))
+                            "the local header carries no extra field"))))
+          (p/then (fn [_] (done)))
+          (p/catch (fn [cause]
+                     (t/is false (str "export failed: " cause))
+                     (done)))))))

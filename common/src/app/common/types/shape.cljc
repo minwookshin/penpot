@@ -17,9 +17,10 @@
    [app.common.record :as cr]
    [app.common.schema :as sm]
    [app.common.schema.generators :as sg]
+   [app.common.svg :as csvg]
    [app.common.transit :as t]
    [app.common.types.color :as clr]
-   [app.common.types.fills :refer [schema:fills fill->color]]
+   [app.common.types.fills :as ctf]
    [app.common.types.grid :as ctg]
    [app.common.types.path :as path]
    [app.common.types.plugins :as ctpg]
@@ -44,6 +45,24 @@
 
 ;; Marker protocol
 (defprotocol IShape)
+
+(defprotocol IShapeAttrs
+  (-set-attrs [shape attrs]
+    "`shape` with `attrs`, pairs of attribute and value, set in one step."))
+
+(defn set-attrs
+  "`shape` with `attrs`, a seq of [attribute value] pairs, set in order; a
+  nil value removes the attribute. Shapes that implement `IShapeAttrs` do it
+  in one step."
+  [shape attrs]
+  (if #?(:cljs (implements? IShapeAttrs shape) :clj false)
+    (-set-attrs shape attrs)
+    (reduce (fn [shape [attr val]]
+              (if (nil? val)
+                (dissoc shape attr)
+                (assoc shape attr val)))
+            shape
+            attrs)))
 
 (cr/defrecord Shape [id name type x y width height rotation selrect points
                      transform transform-inverse parent-id frame-id flip-x flip-y]
@@ -138,13 +157,11 @@
    [:stroke-opacity {:optional true} ::sm/safe-number]
    [:stroke-style {:optional true}
     [::sm/one-of #{:solid :dotted :dashed :mixed}]]
-   [:stroke-width {:optional true} ::sm/safe-number]
-   ;; wasm-render only, backwards compatible
-   [:stroke-per-side {:optional true} :boolean]
-   [:stroke-width-top {:optional true} ::sm/safe-number]
-   [:stroke-width-right {:optional true} ::sm/safe-number]
-   [:stroke-width-bottom {:optional true} ::sm/safe-number]
-   [:stroke-width-left {:optional true} ::sm/safe-number]
+   [:stroke-width {:optional true} ::sm/non-negative-safe-number]
+   [:stroke-width-top {:optional true} ::sm/non-negative-safe-number]
+   [:stroke-width-right {:optional true} ::sm/non-negative-safe-number]
+   [:stroke-width-bottom {:optional true} ::sm/non-negative-safe-number]
+   [:stroke-width-left {:optional true} ::sm/non-negative-safe-number]
    [:stroke-dash {:optional true} ::sm/safe-number]
    [:stroke-gap {:optional true} ::sm/safe-number]
    [:stroke-alignment {:optional true}
@@ -188,8 +205,82 @@
    [:width ::sm/safe-number]
    [:height ::sm/safe-number]])
 
+(def ^:private schema:svg-scalar-gen
+  "Small generation-only scalar for svg attr values. Validation stays
+  wide (`:string`, any `::sm/number`, `:boolean`), but the default
+  `::sm/number` generator emits unbounded doubles whose own precision
+  pass overflows float: bound everything explicitly here."
+  (sg/one-of
+   (sg/word-string)
+   (sg/small-int :min -1000 :max 1000)
+   (sg/small-double :min -1000 :max 1000)
+   (sg/elements [true false])))
+
+(def ^:private schema:svg-scalar
+  "A scalar svg attr value: trimmed strings or numbers/booleans
+  straight from programmatic svg data."
+  [:or {:gen/gen schema:svg-scalar-gen}
+   :string ::sm/number :boolean])
+
+(def schema:svg-attrs
+  "Closed `:svg-attrs`: every key birth can store, derived from
+  `csvg/svg-stored-attr-keys` (the whitelist in stored spelling), so
+  birth and validation cannot drift apart. Values are the scalars birth
+  stores (trimmed strings, or numbers/booleans straight from
+  programmatic svg data), except `:style`, which birth parses into a
+  map. `:tag` stays a keyword: switching it to string would touch ~22
+  comparison sites and 7 tag sets for zero behavior gain."
+  (into [:map {:title "SvgAttrs" :closed true}]
+        (map (fn [k]
+               [k {:optional true}
+                (if (= k :style)
+                  [:map-of :keyword schema:svg-scalar]
+                  schema:svg-scalar)]))
+        csvg/svg-stored-attr-keys))
+
+(def ^:private schema:svg-shallow-node-gen
+  "Bounded generator for the svg node schemas below: one shallow node.
+  The schemas are recursive, and unbounded recursive generation grows
+  monster trees that OOM around ~200 sampled shapes. Hand-written tests
+  cover deep nesting; generation only needs small valid nodes."
+  (sg/one-of
+   (sg/elements [{:tag :g :attrs {}}
+                 {:tag :g :attrs {} :content []}
+                 {:tag :g :attrs {} :content ["text"]}
+                 {:tag :rect :attrs {:x "0"} :content []}])))
+
+(def schema:svg-def-node
+  "A `:svg-defs` node: keyword tag, whitelisted attrs, recursive content
+  that may interleave text. Closed: birth and migration normalize def
+  nodes to exactly these keys, and turn string tags into keywords."
+  [:schema {:registry
+            {::svg-def-node
+             [:map {:closed true
+                    :gen/gen schema:svg-shallow-node-gen}
+              [:tag :keyword]
+              [:attrs schema:svg-attrs]
+              [:content {:optional true}
+               [:vector [:or :string [:ref ::svg-def-node]]]]]}}
+   [:ref ::svg-def-node]])
+
+(def schema:svg-content-node
+  "An svg-raw `:content` tree node: keyword tag, spelling-only
+  kebab-ized attrs (open: the sidebar reads keys outside the whitelist,
+  such as `:stroke-style`), recursive content that may interleave text."
+  [:schema {:registry
+            {::svg-content-node
+             [:map {:gen/gen schema:svg-shallow-node-gen}
+              [:tag :keyword]
+              [:attrs {:optional true} :map]
+              [:content {:optional true}
+               [:vector [:or :string [:ref ::svg-content-node]]]]]}}
+   [:ref ::svg-content-node]])
+
 (def schema:shape-generic-attrs
-  [:map {:title "ShapeGenericAttrs"}
+  [:map {:title "ShapeGenericAttrs"
+         ;; Generated shapes must not carry svg provenance: the closed
+         ;; svg schemas above would fill them with random attrs.
+         :gen/fmap (fn [m] (dissoc m :svg-attrs :svg-defs))}
    [:page-id {:optional true} ::sm/uuid]
    [:component-id {:optional true}  ::sm/uuid]
    [:component-file {:optional true} ::sm/uuid]
@@ -203,7 +294,7 @@
    [:locked {:optional true} :boolean]
    [:hidden {:optional true} :boolean]
    [:masked-group {:optional true} :boolean]
-   [:fills {:optional true} schema:fills]
+   [:fills {:optional true} ctf/schema:fills]
    [:proportion {:optional true} ::sm/safe-number]
    [:proportion-lock {:optional true} :boolean]
    [:constraints-h {:optional true}
@@ -211,10 +302,10 @@
    [:constraints-v {:optional true}
     [::sm/one-of vertical-constraint-types]]
    [:fixed-scroll {:optional true} :boolean]
-   [:r1 {:optional true} ::sm/safe-number]
-   [:r2 {:optional true} ::sm/safe-number]
-   [:r3 {:optional true} ::sm/safe-number]
-   [:r4 {:optional true} ::sm/safe-number]
+   [:r1 {:optional true} ::sm/non-negative-safe-number]
+   [:r2 {:optional true} ::sm/non-negative-safe-number]
+   [:r3 {:optional true} ::sm/non-negative-safe-number]
+   [:r4 {:optional true} ::sm/non-negative-safe-number]
    [:opacity {:optional true} ::sm/safe-number]
    [:grids {:optional true}
     [:vector {:gen/max 2} ctg/schema:grid]]
@@ -233,6 +324,11 @@
    [:grow-type {:optional true}
     [::sm/one-of grow-types]]
    [:applied-tokens {:optional true} cto/schema:applied-tokens]
+   ;; The resolved values the shape was set to for its applied tokens
+   [:token-values {:optional true}
+    [:map-of {:gen/max 3}
+     [:keyword {:gen/elements [:fill :r1 :opacity :font-family :typography]}]
+     [:any {:gen/elements [1 0.5 "#ff0000" "uppercase" ["Inter"] {:font-size 12}]}]]]
    [:plugin-data {:optional true} ctpg/schema:plugin-data]
 
    ;; `rotation`, `flip-x` and `flip-y` are fields of the `Shape` record (see
@@ -266,15 +362,19 @@
    ;; it, and `setup-shape` drops it when a caller passes nil.
    [:hide-in-viewer {:optional true} :boolean]
 
-   ;; The SVG provenance an import leaves on a shape. Typed `:map` rather than
-   ;; more precisely on purpose: legacy files hold `svg-transform` as a plain
-   ;; `{:a … :f}` map rather than a `::gmt/matrix` record, and `svg-viewbox` as
-   ;; either a `::grc/rect` record or a plain map, so a tighter schema here
-   ;; would reject files that are otherwise valid. The graph *column* types are
-   ;; tightened separately, where a wrong guess costs a column rather than a
-   ;; rejected file (`app.graph.schema.contract/type-overrides`).
-   [:svg-attrs {:optional true} :map]
-   [:svg-defs {:optional true} :map]
+   ;; The SVG provenance an import leaves on a shape. `:svg-attrs` is
+   ;; closed over the whitelist in stored spelling (see
+   ;; `schema:svg-attrs`): legacy files hold `svg-transform` as a plain
+   ;; `{:a … :f}` map rather than a `::gmt/matrix` record, and
+   ;; `svg-viewbox` as either a `::grc/rect` record or a plain map, so a
+   ;; tighter schema on those two would reject files that are otherwise
+   ;; valid. The graph *column* types are tightened separately, where a
+   ;; wrong guess costs a column rather than a rejected file
+   ;; (`app.graph.schema.contract/type-overrides`). Outer `:svg-defs`
+   ;; keys are id strings at birth and keywords after JSON decode, so
+   ;; both are accepted; node tags decode back to keywords.
+   [:svg-attrs {:optional true} schema:svg-attrs]
+   [:svg-defs {:optional true} [:map-of [:or :string :keyword] schema:svg-def-node]]
    [:svg-transform {:optional true} :map]
    [:svg-viewbox {:optional true} :map]])
 
@@ -349,7 +449,9 @@
    ;; string itself: `<text>hi</text>` becomes one svg-raw for the element
    ;; and another for `"hi"`. `app.common.files.shapes-builder/parse-svg-element`
    ;; carries a FIXME about exactly that. Both forms are legal and stored.
-   [:content {:optional true} [:or :map :string]]])
+   ;; Element nodes follow `schema:svg-content-node` (keyword tags, attrs
+   ;; kebab-ized in spelling only).
+   [:content {:optional true} [:or schema:svg-content-node :string]]])
 
 (def schema:image-attrs
   [:map {:title "ImageAttrs"}
@@ -516,7 +618,7 @@
     :hidden :masked-group :fills :proportion :proportion-lock :constraints-h
     :constraints-v :fixed-scroll :r1 :r2 :r3 :r4 :rotation :opacity :grids :exports
     :strokes :blend-mode :interactions :shadow :blur :background-blur :grow-type :applied-tokens
-    :plugin-data})
+    :token-values :plugin-data})
 
 (def ^:private allowed-shape-geom-attrs #{:x :y :width :height})
 (def ^:private allowed-shape-base-attrs #{:id :name :type :selrect :points :transform
@@ -734,6 +836,24 @@
         (cond-> (nil? (:transform-inverse shape))
           (assoc :transform-inverse (gmt/matrix)))
         (gpr/setup-proportions))))
+
+(defn convert-image-shape
+  "Converts a legacy :image shape into a :rect with its metadata as an image fill."
+  [shape]
+  (if (cfh/image-shape? shape)
+    (let [metadata (:metadata shape)
+          image    (-> (select-keys metadata clr/image-attrs)
+                       (assoc :keep-aspect-ratio false))
+          fill     (when (sm/valid? clr/schema:image image)
+                     {:fill-image image
+                      :fill-opacity 1})]
+      (if (and (some? fill) (sm/valid? ctf/schema:fill fill))
+        (-> shape
+            (assoc :fills (into [fill] (:fills shape)))
+            (dissoc :metadata)
+            (assoc :type :rect))
+        shape))
+    shape))
 
 ;; --- SHAPE SERIALIZATION
 
@@ -1024,7 +1144,7 @@
   (let [process-fill (fn [shape [position fill]]
                        (process-fn shape
                                    position
-                                   (fill->color fill)
+                                   (ctf/fill->color fill)
                                    set-fill-color
                                    attach-fill-color
                                    detach-fill-color))
@@ -1075,14 +1195,14 @@
 (defn- get-text-node-colors
   "Get all colors used by a node of a text shape"
   [node]
-  (concat (map fill->color (:fills node))
+  (concat (map ctf/fill->color (:fills node))
           (map clr/stroke->color (:strokes node))))
 
 (defn get-all-colors
   "Get all colors used by a shape, in any section."
   [shape]
   ;; FIXME: all this functions should be really in color?
-  (concat (map fill->color (:fills shape))
+  (concat (map ctf/fill->color (:fills shape))
           (map clr/stroke->color (:strokes shape))
           (map clr/shadow->color (:shadow shape))
           (when (= (:type shape) :frame)
@@ -1092,6 +1212,34 @@
                       (concat colors (get-text-node-colors node)))
                     ()
                     (txt/node-seq (:content shape))))))
+
+(def ^:private check-gradient
+  (sm/check-fn clr/schema:gradient :hint "invalid shape gradient"))
+
+(def ^:private check-gradient-fill
+  (sm/check-fn ctf/schema:fill :hint "invalid shape gradient fill"))
+
+(def ^:private check-gradient-stroke
+  (sm/check-fn schema:stroke :hint "invalid shape gradient stroke"))
+
+(defn check-shape-gradients
+  "Checks the gradients in a shape's fills, strokes and text without
+  requiring the rest of a legacy shape to match the current schema."
+  [shape]
+  (let [text-nodes (when (= :text (:type shape))
+                     (concat (txt/node-seq (:content shape))
+                             (when (seqable? (:position-data shape))
+                               (:position-data shape))))]
+    (doseq [node (cons shape text-nodes)]
+      (when (some? (:fill-color-gradient node))
+        (check-gradient (:fill-color-gradient node)))
+      (when (some? (:stroke-color-gradient node))
+        (check-gradient (:stroke-color-gradient node)))
+      (when (seqable? (:fills node))
+        (run! check-gradient-fill (filter #(and (map? %) (contains? % :fill-color-gradient)) (:fills node))))
+      (when (seqable? (:strokes node))
+        (run! check-gradient-stroke (filter #(and (map? %) (contains? % :stroke-color-gradient)) (:strokes node)))))
+    shape))
 
 (defn uses-library-color?
   "Check if the shape uses the given library color."

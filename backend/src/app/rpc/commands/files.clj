@@ -16,13 +16,16 @@
    [app.common.files.stats :as cfs]
    [app.common.files.tokens :as cfo]
    [app.common.logging :as l]
+   [app.common.logic.tokens-propagation :as cltp]
    [app.common.schema :as sm]
    [app.common.schema.desc-js-like :as-alias smdj]
    [app.common.time :as ct]
    [app.common.transit :as t]
    [app.common.types.components-list :as ctkl]
    [app.common.types.file :as ctf]
+   [app.common.types.plugins :as ctpg]
    [app.common.types.tokens-lib :as ctob]
+   [app.common.types.tokens-status :as ctos]
    [app.common.uri :as uri]
    [app.config :as cf]
    [app.db :as db]
@@ -30,6 +33,7 @@
    [app.features.fdata :as feat.fdata]
    [app.features.logical-deletion :as ldel]
    [app.http.sse :as sse]
+   [app.jobs :as jobs]
    [app.loggers.audit :as-alias audit]
    [app.loggers.webhooks :as-alias webhooks]
    [app.msgbus :as mbus]
@@ -40,12 +44,12 @@
    [app.rpc.cond :as-alias cond]
    [app.rpc.doc :as-alias doc]
    [app.rpc.helpers :as rph]
+   [app.rpc.notifications :as ntf]
    [app.rpc.permissions :as perms]
    [app.util.blob :as blob]
    [app.util.events :as events]
    [app.util.pointer-map :as pmap]
    [app.util.services :as sv]
-   [app.worker :as wrk]
    [cuerdas.core :as str]))
 
 ;; --- FEATURES
@@ -91,8 +95,14 @@
 (def has-comment-permissions?
   (perms/make-comment-predicate-fn perms/get-file-read-permissions))
 
+(def has-delete-permissions?
+  (perms/make-deletion-predicate-fn bfc/get-file-permissions))
+
 (def check-edition-permissions!
   (perms/make-check-fn has-edit-permissions?))
+
+(def check-delete-permissions
+  (perms/make-check-fn has-delete-permissions?))
 
 (def check-read-permissions!
   (perms/make-check-fn has-read-permissions?))
@@ -215,13 +225,16 @@
           (feat.fdata/realize-pointers cfg file)
           file)
 
-        ;; This operation is needed for backward comapatibility with
-        ;; frontends that does not support objects-map mechanism; this
-        ;; just converts all objects map instaces to plain maps
-        (if (and (contains? (:features file) "fdata/objects-map")
-                 (not (contains? (:features params) "fdata/objects-map")))
-          (feat.fdata/realize-objects cfg file)
-          file)))))
+        ;; `fdata/objects-map` is not negotiated: the feature is
+        ;; consolidated and every client decodes `ObjectsMap` through its
+        ;; transit handler. Converting it here rewrites the page map, and
+        ;; doing that on a page that is still a pointer produces a fresh
+        ;; fragment id with no row behind it (a read never persists), so
+        ;; the client would get a 404 for every page.
+
+        ;; The storage pointer is internal bookkeeping: it never leaves the
+        ;; backend in a response.
+        (bfc/file->response file)))))
 
 ;; --- COMMAND QUERY: get-file-fragment (by id)
 
@@ -230,7 +243,7 @@
    [:id ::sm/uuid]
    [:file-id ::sm/uuid]
    [:created-at ::ct/inst]
-   [:content ::sm/any]])
+   [:data ::sm/any]])
 
 (def schema:get-file-fragment
   [:map {:title "get-file-fragment"}
@@ -239,16 +252,39 @@
    [:share-id {:optional true} ::sm/uuid]])
 
 (defn- get-file-fragment
-  [cfg file-id fragment-id]
-  (some-> (db/get cfg :file-data {:file-id file-id :id fragment-id :type "fragment"})
-          (update :data blob/decode)))
+  "Read one fragment of a file for the client that holds its pointer.
 
-(defn- check-fragment-scope!
+  This is the public contract for fragments and it serves unmarked rows
+  only: a row that `file-gc` marked as deleted is rejected with
+  `:not-found`, even though the internal loader (`fdata/load-pointer`)
+  still reads it until `objects-gc` purges it. The asymmetry is
+  deliberate. Marking is computed from the current main data and every
+  unpurged snapshot, so a client that read the current revision never
+  holds a pointer to a marked row; the internal loader tolerates them
+  because maintenance operations (delete, absorb, restore) need pointers
+  that are marked but not purged yet."
+  [cfg file-id fragment-id]
+  ;; Resolve through the file data backend: a fragment can live on cold
+  ;; storage, and reading its row directly would hand `nil` to `blob/decode`.
+  ;; Only the public fields leave the backend: the row also carries the
+  ;; internal storage pointer and the backend metadata.
+  (when-let [row (db/get cfg :file-data {:file-id file-id
+                                         :id fragment-id
+                                         :type "fragment"})]
+    (let [fragment (->> row
+                        (feat.fdata/resolve-file-data cfg)
+                        (feat.fdata/decode-file-data cfg))]
+      (select-keys fragment (sm/keys schema:file-fragment)))))
+
+(defn- check-fragment-scope
   "Checks that the fragment is reachable from the pages authorized by
-  the share-link. Raises a :not-found exception if the fragment is not reachable."
+  the share-link. Raises a :not-found exception if the fragment is not reachable.
+  Only the fragments of the link's pages are authorized: root-level pointers
+  (such as the file's components) never pass."
   [cfg file-id fragment-id pages]
   (let [fdata (-> (bfc/get-file cfg file-id :read-only? true)
                   (get :data)
+                  (select-keys [:pages-index])
                   (update :pages-index select-keys pages))]
     (when-not (contains? (feat.fdata/get-used-pointer-ids fdata) fragment-id)
       (ex/raise :type :not-found
@@ -266,9 +302,70 @@
                  (let [perms (perms/get-file-read-permissions cfg profile-id file-id share-id)]
                    (check-read-permissions! perms)
                    (when (= :share-link (:type perms))
-                     (check-fragment-scope! cfg file-id fragment-id (:pages perms)))
+                     (check-fragment-scope cfg file-id fragment-id (:pages perms)))
                    (-> (get-file-fragment cfg file-id fragment-id)
                        (rph/with-http-cache long-cache-duration))))))
+
+;; --- COMMAND QUERY: get-file-changes
+
+(def ^:private max-file-changes
+  "Changes a session gets back at most; with more it loads the file again."
+  200)
+
+(def ^:private max-file-changes-size
+  "Stored bytes of changes a session gets back at most; with more it loads
+  the file again."
+  (* 4 1024 1024))
+
+(def ^:private sql:get-file-changes-size
+  "select coalesce(sum(octet_length(changes)), 0) as size
+     from file_change
+    where file_id = ?
+      and revn > ?
+      and changes is not null")
+
+(def ^:private sql:get-file-changes
+  "select revn, session_id, profile_id, changes
+     from file_change
+    where file_id = ?
+      and revn > ?
+      and changes is not null
+    order by revn asc")
+
+(defn- get-missed-changes
+  "The rows of the changes of the file `file-id` after `revn`, or nil when
+  the session has to load the file again: its `revn` is past the one of the
+  file, `file-revn`, or the changes are too many or too large."
+  [conn file-id revn file-revn]
+  (when (<= 0 (- file-revn revn) max-file-changes)
+    (let [{:keys [size]} (db/exec-one! conn [sql:get-file-changes-size file-id revn])]
+      (when (<= size max-file-changes-size)
+        (db/exec! conn [sql:get-file-changes file-id revn])))))
+
+(def ^:private schema:get-file-changes
+  [:map {:title "get-file-changes"}
+   [:file-id ::sm/uuid]
+   [:revn {:min 0} ::sm/int]])
+
+(sv/defmethod ::get-file-changes
+  "The changes saved in the file after `revn`, for a session that missed
+  their notifications (a lost connection, a frozen tab). `:complete` is
+  false when they are too many or too large, some aren't kept any more or
+  `revn` is past the file's: the session has to load the file again."
+  {::doc/added "2.21"
+   ::sm/params schema:get-file-changes}
+  [cfg {:keys [::rpc/profile-id file-id revn]}]
+  (db/run! cfg (fn [{:keys [::db/conn]}]
+                 (check-read-permissions! conn profile-id file-id)
+                 (let [file (db/get conn :file {:id file-id} {::db/columns [:revn :vern]})
+                       rows (get-missed-changes conn file-id revn (:revn file))]
+                   {:revn (:revn file)
+                    :vern (:vern file)
+                    ;; Every revision up to the last one of the file
+                    :complete (and (some? rows)
+                                   (= (range (inc revn) (inc (:revn file)))
+                                      (distinct (map :revn rows))))
+                    :changes (mapv #(update % :changes blob/decode) rows)}))))
 
 ;; --- COMMAND QUERY: get-project-files
 
@@ -395,6 +492,27 @@
                                     [id-or-ids]
                                     id-or-ids)))))
 
+(defn- prune-for-reader
+  "`page` with the objects a reader needs to show `id-or-ids`. When the page
+  applies tokens, their layout scope (`cltp/layout-scope`), or the whole
+  page when they hold the root: a token out of date around them may change
+  them, and the reader sets those shapes before reducing the page to them.
+  Otherwise they and their children."
+  [page id-or-ids]
+  (let [objects (:objects page)
+        ids     (filterv #(contains? objects %)
+                         (if (uuid? id-or-ids) [id-or-ids] id-or-ids))]
+    (if (and (some? (:tokens page)) (seq ids))
+      (if-let [scope (cltp/layout-scope objects ids)]
+        (assoc page :objects
+               (into {}
+                     (keep (fn [id]
+                             (when-let [object (get objects id)]
+                               [id object])))
+                     scope))
+        page)
+      (prune-objects page ids))))
+
 (defn- prune-thumbnails
   "Given the page data, removes the `:thumbnail` prop from all
   shapes."
@@ -430,7 +548,7 @@
                   (cfeat/check-client-features! (:features params))
                   (cfeat/check-file-features! (:features file)))
 
-        page  (binding [pmap/*load-fn* (partial feat.fdata/load-pointer cfg file-id)]
+        page  (feat.fdata/with-pointers cfg
                 (let [page (dm/get-in file [:data :pages-index resolved-page-id])]
                   (if (pmap/pointer-map? page)
                     (deref page)
@@ -441,9 +559,9 @@
                 :code :object-not-found
                 :hint "object not found"))
 
-    (cond-> (prune-thumbnails page)
+    (cond-> (prune-thumbnails (bfc/assoc-page-tokens cfg file page))
       (some? object-id)
-      (prune-objects object-id))))
+      (prune-for-reader object-id))))
 
 (def schema:get-page
   [:map {:title "get-page"}
@@ -510,9 +628,34 @@
                   (sort-by #(str/lower (:name %)))
                   (into [] (take limit)))}))
 
+(defn- tokens-source-revn
+  "`{:id :revn}` of the library the file of `data` takes its tokens from;
+  nil when it takes its own."
+  [cfg data]
+  (let [source-id (cfo/get-tokens-source data)]
+    (when (and (some? source-id) (not= source-id (:id data)))
+      {:id source-id
+       :revn (:revn (bfc/get-file cfg source-id :load-data? false :throw-if-not-exists? false))})))
+
+(defn- summary-tokens
+  "What a reader needs to set the component `samples` of the library `file`
+  to the current values of their tokens: the tokens they apply and the ones
+  these reference, the rem base and the revision of the tokens source, kept
+  to know when they change. Nil when the file doesn't keep the values of
+  its tokens or the samples apply none."
+  [cfg {:keys [data] :as file} samples]
+  (when (bfc/token-values? file)
+    (when-let [tokens (cfo/get-pages-tokens data
+                                            (bfc/get-tokens-source-lib cfg data)
+                                            (map #(select-keys % [:objects]) samples))]
+      (cond-> {:tokens tokens
+               :base-font-size (ctf/get-base-font-size data)}
+        (some? (cfo/get-tokens-source data))
+        (assoc :tokens-source (tokens-source-revn cfg data))))))
+
 (defn- calculate-library-summary
   "Calculate the file library summary (counters and samples)"
-  [{:keys [data] :as file}]
+  [cfg {:keys [data] :as file}]
   (let [load-objects
         (fn [sample]
           (mapv #(ctf/load-component-objects data %) sample))
@@ -529,13 +672,23 @@
         token-sets-count   (if (some? tokens-lib) (count (ctob/get-sets tokens-lib)) 0)
         token-themes-count (if (some? tokens-lib) (count (ctob/get-themes-no-hidden tokens-lib)) 0)]
 
-    {:components components-sample
-     :variants {:count (count variant-ids)}
-     :colors (sample-assets (:colors data) 3)
-     :typographies (sample-assets (:typographies data) 3)
-     :tokens-count tokens-count
-     :token-sets-count token-sets-count
-     :token-themes-count token-themes-count}))
+    (merge
+     {:components components-sample
+      :variants {:count (count variant-ids)}
+      :colors (sample-assets (:colors data) 3)
+      :typographies (sample-assets (:typographies data) 3)
+      :tokens-count tokens-count
+      :token-sets-count token-sets-count
+      :token-themes-count token-themes-count}
+     (summary-tokens cfg file (:sample components-sample)))))
+
+(defn- summary-tokens-current?
+  "False when `summary` carries the tokens of a tokens source that has
+  changed since: they are calculated again."
+  [cfg {:keys [tokens-source]}]
+  (or (nil? tokens-source)
+      (= (:revn tokens-source)
+         (:revn (bfc/get-file cfg (:id tokens-source) :load-data? false :throw-if-not-exists? false)))))
 
 (def ^:private file-summary-cache-key-ttl
   (ct/duration {:days 30}))
@@ -552,20 +705,27 @@
   (let [get-from-cache
         (fn [{:keys [::rds/conn]} cache-key]
           (when-let [result (rds/get conn cache-key)]
-            (let [file    (bfc/get-file cfg id :load-data? false)
-                  summary (t/decode-str result)]
-              (-> (assoc file :library-summary summary)
-                  (dissoc :data)))))
+            (let [summary (t/decode-str result)]
+              (when (summary-tokens-current? cfg summary)
+                (let [file (bfc/get-file cfg id :load-data? false)]
+                  (-> (assoc file :library-summary summary)
+                      (dissoc :data :migrations)
+                      (bfc/file->response)))))))
 
         calculate-from-db
         (fn []
           (let [file   (bfc/get-file cfg id)
-                result (binding [pmap/*load-fn* (partial feat.fdata/load-pointer cfg id)]
-                         (calculate-library-summary file))]
+                result (feat.fdata/with-pointers cfg
+                         (calculate-library-summary cfg file))]
+            ;; The storage pointer is internal bookkeeping: this summary is an
+            ;; RPC response and must not expose it. The applied migrations go
+            ;; for the same reason: this endpoint is not where a client
+            ;; completes a read, and `schema:file` declares the key optional.
             (-> file
                 (assoc :library-summary result)
                 (dissoc :legacy-data)
-                (dissoc :data))))
+                (dissoc :data :migrations)
+                (bfc/file->response))))
 
         persist-to-cache
         (fn [{:keys [::rds/conn]} data cache-key]
@@ -607,11 +767,24 @@
 
   (let [process-row
         (fn [{:keys [id library-file-ids]}]
-          (let [file (get-file-with-summary cfg id)]
-            (assoc file :library-file-ids (db/decode-pgarray library-file-ids #{}))))
+          ;; One shared file that fails to load (for example, a migration
+          ;; error on old data) must not break the whole list; skip it
+          ;; and report it with its id. Old data can also fail with a JVM
+          ;; Error (an assert or a deep recursion), so catch Throwable.
+          (try
+            (let [file (get-file-with-summary cfg id)]
+              (assoc file :library-file-ids (db/decode-pgarray library-file-ids #{})))
+            (catch Throwable cause
+              (when (instance? InterruptedException cause)
+                (.interrupt (Thread/currentThread)))
+              (l/error :hint "unable to load shared file"
+                       :file-id (str id)
+                       :team-id (str team-id)
+                       :cause cause)
+              nil)))
 
         xform
-        (map process-row)]
+        (keep process-row)]
 
     (->> (db/plan conn [sql:team-shared-files team-id] {:fetch-size 1})
          (transduce xform conj #{}))))
@@ -674,7 +847,7 @@
 (defn- get-file-stats
   [{:keys [::db/conn] :as cfg} file-id]
   (let [file    (bfc/get-file cfg file-id)
-        base    (binding [pmap/*load-fn* (partial feat.fdata/load-pointer cfg file-id)]
+        base    (feat.fdata/with-pointers cfg
                   (cfs/calc-file-stats (:data file)))
         lib-cnt (get-file-stats-library-counts conn file-id)]
     (-> base
@@ -719,6 +892,56 @@
   [cfg {:keys [::rpc/profile-id id]}]
   (check-read-permissions! cfg profile-id id)
   (get-file-stats cfg id))
+
+
+;; --- COMMAND QUERY: get-file-plugin-data
+
+(def ^:private schema:get-file-plugin-data
+  [:map {:title "get-file-plugin-data"}
+   [:id ::sm/uuid]
+   [:namespace {:optional true} :keyword]])
+
+(sv/defmethod ::get-file-plugin-data
+  "Return the file-level plugin data: the arbitrary key/value metadata
+   stored on the file root through the Plugin API. Optionally narrowed
+   to a single `namespace`. Lets external tooling read metadata such as
+   issue or commit references without downloading the whole file."
+  {::doc/added "2.20"
+   ::sm/params schema:get-file-plugin-data
+   ::sm/result ctpg/schema:plugin-data
+   ::db/transaction true}
+  [{:keys [::db/conn] :as cfg} {:keys [::rpc/profile-id id namespace]}]
+  (check-read-permissions! conn profile-id id)
+  (let [plugin-data (-> (bfc/get-file cfg id)
+                        (get-in [:data :plugin-data]))]
+    (if namespace
+      (select-keys plugin-data [namespace])
+      (or plugin-data {}))))
+
+;; --- COMMAND QUERY: get-file-tokens
+
+(def ^:private schema:get-file-tokens
+  [:map {:title "get-file-tokens"}
+   [:file-id ::sm/uuid]])
+
+(sv/defmethod ::get-file-tokens
+  "Return the design tokens of a file as a DTCG document, or nil when
+   the file has none. Active themes and sets come from the file's
+   tokens status. Cheap alternative to `get-file` when only the tokens
+   are needed."
+  {::doc/added "2.20"
+   ::sm/params schema:get-file-tokens
+   ::sm/result [:maybe [:map-of :string :any]]}
+  [cfg {:keys [::rpc/profile-id file-id]}]
+  (bfc/check-file-exists cfg file-id)
+  (check-read-permissions! cfg profile-id file-id)
+  (let [{:keys [data]} (bfc/get-file cfg file-id)]
+    (feat.fdata/with-pointers cfg
+      (when-let [tokens-lib (cfo/get-tokens-lib data)]
+        ;; A file can hold tokens without a status: export it with
+        ;; every theme and set inactive
+        (ctob/export-dtcg-json tokens-lib (or (cfo/get-tokens-status data)
+                                              ctos/empty-tokens-status))))))
 
 
 ;; --- COMMAND QUERY: get-file-libraries
@@ -935,34 +1158,43 @@
   (assert (db/connection-map? cfg)
           "expected cfg with valid connection")
 
-  (binding [pmap/*load-fn* (partial feat.fdata/load-pointer cfg file-id)
-            pmap/*tracked* (pmap/create-tracked)]
+  (feat.fdata/with-tracked-pointers cfg
     (let [file (-> (bfc/get-file cfg file-id
                                  :include-deleted? true
                                  :lock-for-update? true)
-                   (update :data ctf/absorb-assets ldata))]
+                   (update :data ctf/absorb-assets ldata)
+                   (update :data (fn [data]
+                                   (cond-> data
+                                     (cfo/effective-tokens-source? data (:id ldata))
+                                     (cfo/absorb-tokens-lib ldata)))))]
 
       (l/trc :hint "library absorbed"
              :library-id (str (:id ldata))
              :file-id (str file-id))
 
-      (bfc/update-file! cfg {:id file-id
-                             :migrations (:migrations file)
-                             :revn (inc (:revn file))
-                             :data (:data file)
-                             :modified-at (ct/now)
-                             :has-media-trimmed false}))))
+      (bfc/update-file! cfg file
+                        :revn (inc (:revn file))
+                        :modified-at (ct/now)
+                        :has-media-trimmed false))))
+
+(defn get-referenced-files
+  "Ids of the live files using the given file as a library, oldest
+  first. Public so the delete cascade can capture the dependents
+  before removing the relations."
+  [cfg library-id]
+  (->> (db/exec! cfg [sql:get-referenced-files library-id])
+       (into [] bfc/xf-map-id)))
 
 (defn- absorb-library*
-  "Find all files using a shared library, and absorb all library assets
-  into the file local libraries"
-  [cfg {:keys [id data] :as library}]
+  "Absorb all library assets, and its tokens lib if it is their tokens
+  source, into the local libraries of the files that use it. The files
+  are the given file-ids, or the ones linked to the library if nil."
+  [cfg {:keys [id data] :as library} file-ids]
 
   (assert (db/connection-map? cfg)
           "expected cfg with valid connection")
 
-  (let [ids (->> (db/exec! cfg [sql:get-referenced-files id])
-                 (sequence bfc/xf-map-id))]
+  (let [ids (or file-ids (get-referenced-files cfg id))]
 
     (l/trc :hint "absorbing library"
            :library-id (str id)
@@ -972,7 +1204,9 @@
     library))
 
 (defn absorb-library
-  [{:keys [::db/conn] :as cfg} id]
+  "Absorb the library into the files that use it. The files are the given
+  file-ids, or the ones linked to the library if omitted."
+  [{:keys [::db/conn] :as cfg} id & {:keys [file-ids]}]
   (let [file (-> (bfc/get-file cfg id
                                :realize? true
                                :lock-for-update? true
@@ -988,7 +1222,7 @@
     (-> (cfeat/get-team-enabled-features cf/flags team)
         (cfeat/check-file-features! (:features file)))
 
-    (absorb-library* cfg file)))
+    (absorb-library* cfg file file-ids)))
 
 (defn- set-file-shared
   [{:keys [::db/conn] :as cfg} {:keys [profile-id id] :as params}]
@@ -1055,23 +1289,22 @@
 ;; --- MUTATION COMMAND: delete-file
 
 (defn- mark-file-deleted
-  [conn team file-id]
+  [{:keys [::db/conn] :as cfg} team file-id]
   (let [delay (ldel/get-deletion-delay team)
         file  (db/update! conn :file
                           {:deleted-at (ct/in-future delay)}
                           {:id file-id}
-                          {::db/return-keys [:id :name :is-shared :deleted-at
+                          {::db/return-keys [:name :deleted-at
                                              :project-id :created-at :modified-at]})]
-
-    ;; Remove all possible relations for that file
-    (db/delete! conn :file-library-rel
-                {:library-file-id file-id})
-
-    (wrk/submit! {::db/conn conn
-                  ::wrk/task :delete-object
-                  ::wrk/params {:object :file
-                                :deleted-at (:deleted-at file)
-                                :id file-id}})
+    ;; Only the mark happens here, so the file disappears at once. The
+    ;; cascade job captures the files using this one as a library,
+    ;; removes the relations and absorbs them: the relations must still
+    ;; exist when the job runs.
+    (jobs/submit cfg
+                 {::jobs/name :delete-object
+                  ::jobs/params {:object :file
+                                 :deleted-at (:deleted-at file)
+                                 :id file-id}})
     file))
 
 (def ^:private
@@ -1081,11 +1314,11 @@
 
 (defn- delete-file
   [{:keys [::db/conn] :as cfg} {:keys [profile-id id] :as params}]
-  (check-edition-permissions! conn profile-id id)
+  (check-delete-permissions conn profile-id id)
   (let [team (teams/get-team conn
                              :profile-id profile-id
                              :file-id id)
-        file (mark-file-deleted conn team id)
+        file (mark-file-deleted cfg team id)
         msgbus (::mbus/msgbus cfg)]
 
     (mbus/pub! msgbus
@@ -1094,11 +1327,19 @@
                          :file-id id
                          :profile-id profile-id})
 
+    ;; Deleting the file ends read access for whoever had it open, and
+    ;; which profiles those are is only known to the connections
+    ;; themselves, so the whole team is announced and the watcher
+    ;; re-checks each of them.
+    (ntf/notify-team-permissions-changed cfg (:id team))
+
     (rph/with-meta (rph/wrap)
-      {::audit/props {:project-id (:project-id file)
+      {::audit/props {:team-id (:id team)
+                      :project-id (:project-id file)
                       :name (:name file)
                       :created-at (:created-at file)
-                      :modified-at (:modified-at file)}})))
+                      :modified-at (:modified-at file)
+                      :deleted-at (:deleted-at file)}})))
 
 (sv/defmethod ::delete-file
   {::doc/added "1.17"
@@ -1164,11 +1405,10 @@
   (check-edition-permissions! conn profile-id library-id)
   (check-library-team-ownership! conn file-id library-id)
 
-  (let [transitive-deps (bfc/get-libraries cfg [library-id])]
-    (when (contains? transitive-deps file-id)
-      (ex/raise :type :validation
-                :code :circular-library-reference
-                :hint "linking this library would create a circular dependency")))
+  (when (= :circular (bfc/library-link-status cfg file-id library-id))
+    (ex/raise :type :validation
+              :code :circular-library-reference
+              :hint "linking this library would create a circular dependency"))
 
   (link-file-to-library conn params)
   (bfc/get-libraries cfg [library-id]))
@@ -1259,17 +1499,50 @@
      AND t.id = ?
      AND f.id = ANY(?::uuid[])")
 
+(def ^:private sql:get-delete-team-projects-candidates
+  "SELECT p.id
+    FROM project AS p
+    JOIN team AS t ON (t.id = p.team_id)
+   WHERE t.deleted_at IS NULL
+     AND t.id = ?
+     AND p.deleted_at IS NOT NULL
+     AND p.id = ANY(?::uuid[])")
+
 (def ^:private schema:permanently-delete-team-files
   [:map {:title "permanently-delete-team-files"}
    [:team-id ::sm/uuid]
-   [:ids [::sm/set ::sm/uuid]]])
+   [:ids [::sm/set ::sm/uuid]]
+   [:project-ids {:optional true} [::sm/set ::sm/uuid]]])
+
+(defn- permanently-delete-team-projects
+  "Brings the deletion of the given projects of the trash forward to
+  `request-at`. Projects of another team or not in the trash are left
+  alone."
+  [{:keys [::db/conn] :as cfg} request-at team-id project-ids]
+  (let [ids (into #{}
+                  d/xf:map-id
+                  (db/exec! conn [sql:get-delete-team-projects-candidates team-id
+                                  (db/create-array conn "uuid" project-ids)]))]
+    (doseq [id ids]
+      (db/update! conn :project
+                  {:deleted-at request-at}
+                  {:id id}
+                  {::db/return-keys false})
+      (jobs/submit cfg
+                   {::jobs/name :delete-object
+                    ::jobs/params {:object :project
+                                   :deleted-at request-at
+                                   :id id}}))))
 
 (defn- permanently-delete-team-files
-  [{:keys [::db/conn]} {:keys [::rpc/request-at team-id ids]}]
+  [{:keys [::db/conn] :as cfg} {:keys [::rpc/request-at team-id ids project-ids]}]
   (let [ids (into #{}
                   d/xf:map-id
                   (db/exec! conn [sql:get-delete-team-files-candidates team-id
                                   (db/create-array conn "uuid" ids)]))]
+
+    (when (seq project-ids)
+      (permanently-delete-team-projects cfg request-at team-id project-ids))
 
     (reduce (fn [acc id]
               (events/tap :progress {:file-id id :index (inc (count acc)) :total (count ids)})
@@ -1277,25 +1550,28 @@
                           {:deleted-at request-at}
                           {:id id}
                           {::db/return-keys false})
-              (wrk/submit! {::db/conn conn
-                            ::wrk/task :delete-object
-                            ::wrk/params {:object :file
-                                          :deleted-at request-at
-                                          :id id}})
+              (jobs/submit cfg
+                           {::jobs/name :delete-object
+                            ::jobs/params {:object :file
+                                           :deleted-at request-at
+                                           :id id}})
               (conj acc id))
             #{}
             ids)))
 
 (sv/defmethod ::permanently-delete-team-files
-  "Mark the specified files to be deleted immediatelly on the
-  specified team. The team-id on params will be used to filter and
-  check writable permissons on team."
+  "Mark the specified files, and the given trashed projects
+  (`project-ids`), to be deleted immediatelly on the specified team.
+  The team-id on params will be used to filter and check delete
+  permissions on team: edition, or a read-only owner (see
+  `app.rpc.permissions/make-deletion-predicate-fn`)."
 
   {::doc/added "2.13"
+   ::doc/changes [["3.0" "Add optional :project-ids param"]]
    ::sm/params schema:permanently-delete-team-files}
 
   [{:keys [::db/pool] :as cfg} {:keys [::rpc/profile-id team-id] :as params}]
-  (teams/check-edition-permissions! pool profile-id team-id)
+  (teams/check-delete-permissions pool profile-id team-id)
   (sse/response #(db/tx-run! cfg permanently-delete-team-files params)))
 
 ;; --- MUTATION COMMAND: restore-files-immediatelly
@@ -1318,8 +1594,18 @@
     WHERE file_id = ANY(?::uuid[])")
 
 (def ^:private sql:restore-file-changes
-  "UPDATE file_change SET deleted_at = null
-    WHERE file_id = ANY(?::uuid[])")
+  ;; Only durable history comes back: a snapshot, the rows that carry `label`.
+  ;; Everything else is deliberately left alone. Revisions are born already
+  ;; scheduled for deletion one hour later, and the collector only looks at
+  ;; rows that carry a date, so unmarking one here would keep it in the table
+  ;; for ever. Rows that still carry a legacy payload without a label are
+  ;; garbage that no read path reaches; 0157-migrate-legacy-file-data deletes
+  ;; them, so they must keep their date and go with the collector.
+  ;; Every write moves `updated_at`: the delta passes copy the rows whose
+  ;; `updated_at` changed, so a restore that left it stale could be missed.
+  "UPDATE file_change SET deleted_at = null, updated_at = now()
+    WHERE file_id = ANY(?::uuid[])
+      AND label IS NOT NULL")
 
 (def ^:private sql:restore-file-data
   "UPDATE file_data SET deleted_at = null
@@ -1333,6 +1619,48 @@
   "UPDATE file_tagged_object_thumbnail SET deleted_at = null
     WHERE file_id = ANY(?::uuid[])")
 
+(def ^:private sql:restore-storage-objects
+  ;; Collect referenced storage ids first (UUID set), then join by PK.
+  ;; `file_data` points at its object with the `storage_object_id` column, so
+  ;; the reference is already a uuid and no JSON cast is needed.
+  "WITH ids AS (SELECT unnest(?::uuid[]) AS file_id),
+        refs AS (
+          SELECT fmo.media_id AS id
+            FROM file_media_object AS fmo
+            JOIN ids ON (ids.file_id = fmo.file_id)
+           WHERE fmo.deleted_at IS NULL
+             AND fmo.media_id IS NOT NULL
+          UNION
+          SELECT fmo.thumbnail_id
+            FROM file_media_object AS fmo
+            JOIN ids ON (ids.file_id = fmo.file_id)
+           WHERE fmo.deleted_at IS NULL
+             AND fmo.thumbnail_id IS NOT NULL
+          UNION
+          SELECT ft.media_id
+            FROM file_thumbnail AS ft
+            JOIN ids ON (ids.file_id = ft.file_id)
+           WHERE ft.deleted_at IS NULL
+             AND ft.media_id IS NOT NULL
+          UNION
+          SELECT fot.media_id
+            FROM file_tagged_object_thumbnail AS fot
+            JOIN ids ON (ids.file_id = fot.file_id)
+           WHERE fot.deleted_at IS NULL
+             AND fot.media_id IS NOT NULL
+          UNION
+          SELECT fd.storage_object_id
+            FROM file_data AS fd
+            JOIN ids ON (ids.file_id = fd.file_id)
+           WHERE fd.deleted_at IS NULL
+             AND fd.storage_object_id IS NOT NULL
+        )
+   UPDATE storage_object AS so
+      SET deleted_at = null
+     FROM refs
+    WHERE so.id = refs.id
+      AND so.deleted_at IS NOT NULL")
+
 (defn- restore-files
   [conn file-ids]
   (let [file-ids (db/create-array conn "uuid" file-ids)]
@@ -1341,7 +1669,13 @@
     (db/exec-one! conn [sql:restore-file-changes file-ids])
     (db/exec-one! conn [sql:restore-file-data file-ids])
     (db/exec-one! conn [sql:restore-file-thumbnails file-ids])
-    (db/exec-one! conn [sql:restore-file-tagged-object-thumbnails file-ids])))
+    (db/exec-one! conn [sql:restore-file-tagged-object-thumbnails file-ids])
+
+    ;; NOTE: the storage objects referenced by the rows we just brought back
+    ;; must stop being marked for deletion. The storage GC cannot delete an
+    ;; object that a live row references (those foreign keys are `NO ACTION`),
+    ;; so a marked object that comes back to life is skipped forever otherwise.
+    (db/exec-one! conn [sql:restore-storage-objects file-ids])))
 
 (def ^:private sql:restore-projects
   "UPDATE project SET deleted_at = null WHERE id = ANY(?::uuid[])")

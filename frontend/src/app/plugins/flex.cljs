@@ -165,7 +165,7 @@
      :set
      (fn [_ value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :rowGap value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -183,7 +183,7 @@
      :set
      (fn [_ value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :columnGap value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -201,7 +201,7 @@
      :set
      (fn [this value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :verticalPadding value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -219,7 +219,7 @@
      :set
      (fn [this value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :horizontalPadding value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -237,7 +237,7 @@
      :set
      (fn [this value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :topPadding value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -255,7 +255,7 @@
      :set
      (fn [this value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :rightPadding value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -273,7 +273,7 @@
      :set
      (fn [this value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :bottomPadding value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -291,7 +291,7 @@
      :set
      (fn [this value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :leftPadding value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -358,6 +358,9 @@
           (not (r/check-permission plugin-id "content:write"))
           (u/not-valid plugin-id :appendChild "Plugin doesn't have 'content:write' permission")
 
+          (u/non-main-into-variant-container? shape child)
+          (u/not-valid plugin-id :appendChild "Only main instances can be added to a variant container")
+
           :else
           (st/emit!
            (dwsh/relocate-shapes #{child-id} id index)
@@ -382,7 +385,7 @@
            (u/not-valid plugin-id :horizontalSizing "Cannot modify a page that is not currently active")
 
            :else
-           (st/emit! (dwsl/update-layout #{id} {:layout-item-h-sizing value})))))}
+           (st/emit! (dwsl/update-layout-child #{id} {:layout-item-h-sizing value})))))}
 
     :verticalSizing
     {:this true
@@ -401,7 +404,7 @@
            (u/not-valid plugin-id :verticalSizing "Cannot modify a page that is not currently active")
 
            :else
-           (st/emit! (dwsl/update-layout #{id} {:layout-item-v-sizing value})))))}))
+           (st/emit! (dwsl/update-layout-child #{id} {:layout-item-v-sizing value})))))}))
 
 (defn layout-child-proxy? [p]
   (obj/type-of? p "LayoutChildProxy"))
@@ -430,7 +433,7 @@
          (u/not-valid plugin-id :absolute "Cannot modify a page that is not currently active")
 
          :else
-         (st/emit! (dwsl/update-layout #{id} {:layout-item-absolute value}))))}
+         (st/emit! (dwsl/update-layout-child #{id} {:layout-item-absolute value}))))}
 
     :zIndex
     {:this true
@@ -641,7 +644,7 @@
      :set
      (fn [_ value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :maxWidth value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -659,7 +662,7 @@
      :set
      (fn [_ value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :minWidth value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -677,7 +680,7 @@
      :set
      (fn [_ value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :maxHeight value)
 
          (not (r/check-permission plugin-id "content:write"))
@@ -695,7 +698,7 @@
      :set
      (fn [_ value]
        (cond
-         (not (sm/valid-safe-number? value))
+         (not (sm/valid-non-negative-safe-number? value))
          (u/not-valid plugin-id :minHeight value)
 
          (not (r/check-permission plugin-id "content:write"))

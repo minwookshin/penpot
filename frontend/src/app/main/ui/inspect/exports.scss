@@ -4,10 +4,12 @@
 //
 // Copyright (c) KALEIDOS SUBSIDIARY SL
 
-@use "refactor/common-refactor.scss" as deprecated;
+@use "ds/_borders.scss" as *;
+@use "ds/_sizes.scss" as *;
+@use "ds/typography.scss" as *;
 
 .element-set {
-  padding-bottom: deprecated.$s-16;
+  padding-block-end: var(--sp-l);
   margin: 0;
 }
 
@@ -17,59 +19,48 @@
 
 .title-spacing-export-viewer {
   margin: 0;
-  color: var(--entry-foreground-color-hover);
-  margin-inline-start: calc(-1 * deprecated.$s-8);
-  width: calc(100% + deprecated.$s-8);
-}
-
-.add-export {
-  @extend %button-tertiary;
-
-  height: deprecated.$s-32;
-  width: deprecated.$s-28;
-
-  svg {
-    @extend %button-icon;
-
-    stroke: var(--icon-foreground);
-  }
+  color: var(--color-foreground-primary);
+  margin-inline-start: calc(-1 * var(--sp-s));
+  inline-size: calc(100% + var(--sp-s));
 }
 
 .element-set-content {
-  @include deprecated.flex-column;
-
-  margin-bottom: deprecated.$s-4;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-xs);
+  margin-block-end: var(--sp-xs);
 }
 
 .multiple-exports {
-  @include deprecated.flex-row;
-
+  display: flex;
+  align-items: center;
+  gap: var(--sp-xs);
   grid-column: 1 / span 9;
 }
 
 .label {
-  @extend %mixed-bar;
+  @include use-typography("body-small");
+
+  display: flex;
+  align-items: center;
+  flex-grow: 1;
+  border-radius: $br-8;
+  block-size: $sz-32;
+  padding: var(--sp-s);
+  background-color: var(--color-background-tertiary);
+  color: var(--color-foreground-primary);
 }
 
 .actions {
-  @include deprecated.flex-row;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-xs);
 }
 
 .element-group {
   display: grid;
   grid-template-columns: repeat(9, 1fr);
-  column-gap: deprecated.$s-4;
-
-  .action-btn {
-    @extend %button-tertiary;
-
-    height: deprecated.$s-32;
-    width: deprecated.$s-28;
-
-    svg {
-      @extend %button-icon;
-    }
-  }
+  column-gap: var(--sp-xs);
 }
 
 .input-wrapper {
@@ -78,39 +69,23 @@
   grid-template-columns: subgrid;
 }
 
-.format-select {
+// The scale select is as wide as the format one, so "0.75x" fits.
+.format-select,
+.size-select {
   grid-column: span 3;
   padding: 0;
-
-  .dropdown-upwards {
-    bottom: deprecated.$s-36;
-    width: deprecated.$s-80;
-    top: unset;
-  }
-}
-
-.size-select {
-  grid-column: span 2;
-  padding: 0;
-
-  .dropdown-upwards {
-    bottom: deprecated.$s-36;
-    top: unset;
-    width: deprecated.$s-80;
-  }
 }
 
 .suffix-input {
-  @extend %input-element;
-  @include deprecated.body-small-typography;
+  grid-column: span 2;
+}
 
+// SVG and PDF exports have no scale select: the suffix keeps its width.
+.format-select + .suffix-input {
   grid-column: span 3;
 }
 
 .export-btn {
-  @extend %button-secondary;
-  @include deprecated.uppercase-title-typography;
-
-  height: deprecated.$s-32;
-  width: 100%;
+  justify-content: center;
+  inline-size: 100%;
 }

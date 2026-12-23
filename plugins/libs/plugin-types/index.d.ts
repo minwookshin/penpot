@@ -4,7 +4,7 @@
  */
 export interface Penpot extends Omit<
   Context,
-  'addListener' | 'removeListener'
+  'addListener' | 'removeListener' | 'management'
 > {
   readonly ui: {
     /**
@@ -110,6 +110,7 @@ export interface Penpot extends Omit<
    *  - themechange: event emitted when the user changes its theme. The callback will receive the new theme (currently: either `dark` or `light`)
    *  - filechange: event emitted when a different file is opened. The callback will receive the new file.
    *  - contentsave: event emitted after the file content is saved in the backend. The callback receives no arguments.
+   *  - contentrollback: event emitted after the backend rejected some changes and they were undone in the workspace. The callback receives a `ContentRollback` with the files, pages and shapes affected.
    *  - finish: event emitted when the current file is closed. The callback will receive the id of the closed file.
    *
    * @param type The event type to listen for.
@@ -778,10 +779,277 @@ export interface CommonLayout {
   remove(): void;
 }
 
+/** Current workspace of this browser tab. */
+export interface WorkspaceContext {
+  readonly status: 'none' | 'loading' | 'ready';
+  readonly fileId: string | null;
+  readonly fileName: string | null;
+  readonly teamId: string | null;
+}
+
+/**
+ * A team the user belongs to. Requires `manage:teams`.
+ *
+ * Values are a snapshot taken when the team was listed; changes made through
+ * this object update it.
+ * Property assignments run asynchronously and update values after success.
+ * Backend failures are logged to the console; assignments cannot be awaited.
+ */
+export interface Team {
+  readonly id: string;
+  /** Whether this is the user's personal team. */
+  readonly isDefault: boolean;
+  /**
+   * The team name. Assigning renames the team; requires `manage:teams`.
+   * Trims the name and requires 1 to 250 characters.
+   */
+  name: string;
+  /**
+   * Lists the team's projects. Requires `content:read`.
+   *
+   * @example
+   * ```ts
+   * const [team] = await penpotMgmt.listTeams();
+   * const projects = await team.listProjects();
+   * ```
+   */
+  listProjects(): Promise<Project[]>;
+  /** Lists projects still recoverable from Trash. Requires `content:read`. */
+  listDeletedProjects(): Promise<Project[]>;
+  /** Lists files still recoverable from Trash. Requires `content:read`. */
+  listDeletedFiles(): Promise<ProjectFile[]>;
+  /**
+   * Creates a project in the team. Requires `manage:projects`.
+   *
+   * - Trims `name` and requires 1 to 250 characters.
+   * - Does not change navigation.
+   *
+   * @example
+   * ```ts
+   * const project = await team.createProject({ name: 'Design system' });
+   * ```
+   */
+  createProject(options: { name: string }): Promise<Project>;
+}
+
+/**
+ * A project in the dashboard.
+ *
+ * Values are a snapshot taken when the project was listed; changes made through
+ * this object update it.
+ * Property assignments run asynchronously and update values after success.
+ * Backend failures are logged to the console; assignments cannot be awaited.
+ */
+export interface Project {
+  readonly id: string;
+  readonly teamId: string;
+  /** Whether this is the team's Drafts project. */
+  readonly isDefault: boolean;
+  /** Number of files when the project was listed; file operations do not update it. */
+  readonly fileCount: number;
+  /**
+   * The project name. Assigning renames the project; requires `manage:projects`.
+   * Trims the name and requires 1 to 250 characters.
+   */
+  name: string;
+  /** Whether the project is pinned in the sidebar. Assigning requires `manage:projects`. */
+  pinned: boolean;
+  /**
+   * Lists the files in the project. Requires `content:read`.
+   *
+   * @example
+   * ```ts
+   * const files = await project.listFiles();
+   * ```
+   */
+  listFiles(): Promise<ProjectFile[]>;
+  /** Lists the project's files still recoverable from Trash. Requires `content:read`. */
+  listDeletedFiles(): Promise<ProjectFile[]>;
+  /**
+   * Restores the project through its files using the dashboard's Trash operation.
+   * Requires `manage:projects` and team edit access. Does not require `manage:delete`.
+   * Rejects if the project has no recoverable files, including empty projects.
+   */
+  restore(): Promise<void>;
+  /**
+   * Creates a file with an initial page in the project. Requires `content:write`.
+   *
+   * - Trims `name` and requires 1 to 250 characters.
+   * - Does not open the file. Use `ProjectFile.open` to edit it.
+   *
+   * @example
+   * ```ts
+   * const file = await project.createFile({ name: 'Login' });
+   * await file.open();
+   * ```
+   */
+  createFile(options: { name: string }): Promise<ProjectFile>;
+  /**
+   * Duplicates the project with all its files. Requires `manage:projects`.
+   *
+   * `name` defaults to the name the backend chooses.
+   */
+  duplicate(options?: { name?: string }): Promise<Project>;
+  /** Moves the project to another team. Requires `manage:teams`. */
+  moveTo(team: Team): Promise<void>;
+  /**
+   * Moves the project and its files to Trash. Requires `manage:delete`.
+   * They can be restored during the retention period. Cannot permanently delete.
+   */
+  remove(): Promise<void>;
+}
+
+/**
+ * A file in the dashboard, which may or may not be open.
+ *
+ * Values are a snapshot taken when the file was listed; changes made through
+ * this object update it. To read or edit its content, `open` it and use
+ * `penpot.currentFile`.
+ * Property assignments run asynchronously and update values after success.
+ * Backend failures are logged to the console; assignments cannot be awaited.
+ */
+export interface ProjectFile {
+  readonly id: string;
+  readonly teamId: string;
+  readonly projectId: string;
+  /** Last modification time as an ISO 8601 string in UTC. */
+  readonly modifiedAt: string;
+  /**
+   * The file name. Assigning renames the file; requires `content:write`.
+   * Trims the name and requires 1 to 250 characters.
+   */
+  name: string;
+  /**
+   * Whether the file is shared as a library with its team. Assigning requires
+   * `library:write`. A shared file is listed by
+   * `penpot.library.availableLibraries()`; unsharing copies its assets into
+   * every file that uses it and disconnects them.
+   */
+  shared: boolean;
+  /**
+   * Opens the file in this tab and resolves once its workspace and page are
+   * ready. Requires `content:read`.
+   */
+  open(): Promise<void>;
+  /**
+   * Restores the file using the dashboard's Trash operation, including its parent
+   * project if deleted. Requires `content:write` and team edit access.
+   * Rejects if the file no longer exists. Does not require `manage:delete`.
+   */
+  restore(): Promise<void>;
+  /**
+   * Moves the file to another project of the same team. Requires `content:write`.
+   * Rejects a destination that currently belongs to another team.
+   */
+  moveTo(project: Project): Promise<void>;
+  /**
+   * Duplicates the file in its project. Requires `content:write`.
+   *
+   * `name` defaults to the name the backend chooses.
+   */
+  duplicate(options?: { name?: string }): Promise<ProjectFile>;
+  /**
+   * Moves the file to Trash. Requires `manage:delete`.
+   * It can be restored during the retention period. Cannot permanently delete.
+   */
+  remove(): Promise<void>;
+}
+
+/**
+ * Application management API exposed as `penpotMgmt` to global plugins.
+ *
+ * - Lists teams, projects and files, and opens files, from the dashboard or a
+ *   file workspace. Teams, projects and files are objects with their own
+ *   properties and methods.
+ * - Listing and opening require `content:read`; teams require `manage:teams`.
+ * - File operations on `penpot` require a ready workspace.
+ * - Reacquire file, page and shape objects after changing files.
+ */
+export interface PenpotMgmt {
+  /** Current workspace availability and metadata; usable for file operations when status is `ready`. */
+  readonly workspace: WorkspaceContext;
+  /**
+   * Lists the teams of the user. Requires `manage:teams`.
+   *
+   * @example
+   * ```ts
+   * const teams = await penpotMgmt.listTeams();
+   * ```
+   */
+  listTeams(): Promise<Team[]>;
+  /**
+   * Creates a team with the user as owner. Requires `manage:teams`.
+   *
+   * - Trims `name` and requires 1 to 250 characters.
+   * - Does not change navigation.
+   *
+   * @example
+   * ```ts
+   * const team = await penpotMgmt.createTeam({ name: 'Marketing' });
+   * ```
+   */
+  createTeam(options: { name: string }): Promise<Team>;
+  /**
+   * Lists the projects of a team. Requires `content:read`.
+   *
+   * - `teamId` defaults to the current team.
+   * - Rejects invalid identifiers and backend access errors.
+   *
+   * @example
+   * ```ts
+   * const projects = await penpotMgmt.listProjects();
+   * ```
+   */
+  listProjects(options?: { teamId?: string }): Promise<Project[]>;
+  /**
+   * Lists projects still recoverable from Trash. Requires `content:read`.
+   * `teamId` defaults to the current team. Use `Project.restore` to recover them.
+   */
+  listDeletedProjects(options?: { teamId?: string }): Promise<Project[]>;
+  /**
+   * Lists files still recoverable from Trash. Requires `content:read`.
+   * `teamId` defaults to the current team. Use `ProjectFile.restore` to recover them.
+   */
+  listDeletedFiles(options?: { teamId?: string }): Promise<ProjectFile[]>;
+  /**
+   * Loads a file by id, open or not. Requires `content:read`.
+   *
+   * @example
+   * ```ts
+   * const file = await penpotMgmt.getFile(penpotMgmt.workspace.fileId!);
+   * file.name = 'Checkout';
+   * ```
+   */
+  getFile(fileId: string): Promise<ProjectFile>;
+  /**
+   * Opens a file in this tab and resolves once its workspace and page are ready.
+   *
+   * - `teamId` defaults to the current team.
+   * - Rejects invalid identifiers, failed or superseded navigation, and waits exceeding 30 seconds.
+   *
+   * @example
+   * ```ts
+   * await penpotMgmt.openFile(file.id, { teamId: file.teamId });
+   * ```
+   */
+  openFile(fileId: string, options?: { teamId?: string }): Promise<void>;
+  /** Subscribes to workspace availability and metadata changes. */
+  on(
+    type: 'workspacechange',
+    callback: (workspace: WorkspaceContext) => void,
+  ): symbol;
+  off(listenerId: symbol): void;
+}
+
 /**
  * Represents the context of Penpot, providing access to various Penpot functionalities and data.
  */
 export interface Context {
+  /**
+   * Backs `penpotMgmt`. Its events go through the plugin listener registry,
+   * so `on` and `off` are not part of it.
+   */
+  readonly management?: Omit<PenpotMgmt, 'on' | 'off'>;
   /**
    * Returns the current penpot version.
    */
@@ -896,6 +1164,19 @@ export interface Context {
    * ```
    */
   readonly theme: Theme;
+
+  /**
+   * The Penpot instance URL and the current address in the app, in the
+   * dashboard as well as in the workspace. Requires `content:read` permission.
+   *
+   * @example
+   * ```js
+   * const { baseUrl, href, params } = penpot.location;
+   * console.log(baseUrl); // "https://design.penpot.app/"
+   * console.log(params['file-id']);
+   * ```
+   */
+  readonly location: PenpotLocation;
 
   /**
    * Access to the localStorage proxy
@@ -1293,7 +1574,9 @@ export interface Context {
    * The active page is the one all shape creation and structural operations
    * (`createBoard`, `appendChild`, `insertChild`, property setters, etc.) act upon,
    * so call this (and `await` it) after {@link Context.createPage} before adding
-   * shapes to the newly created page. Requires `content:read` permission.
+   * shapes to the newly created page. The promise resolves once the page is
+   * active and, with the WebGL renderer, once its shapes and pending images
+   * are ready to export. Requires `content:read` permission.
    * @param page the page to open (a Page object or a page UUID string)
    * @param newWindow if true opens the page in a new window, defaults to false
    *
@@ -1362,6 +1645,25 @@ export interface Context {
    * rejected with an Error, both on timeout and on an invalid timeout value.
    */
   waitForLayoutUpdate(timeout?: number): Promise<void>;
+
+  /**
+   * This method returns a promise that will be resolved when pending file
+   * changes have been saved to the backend, or when there is nothing to save.
+   * It force-flushes the persistence buffer first when work is pending.
+   * @param timeout Maximum time to wait, in milliseconds. If the timeout
+   * elapses before the save settles, the promise is rejected. Defaults to
+   * 60000; the promise never waits indefinitely.
+   * @return The promise to be resolved when the save has settled. It is
+   * rejected with an Error on save failure, when changes are rolled back
+   * during the wait, on timeout, or on an invalid timeout value. A save
+   * that failed before the call also rejects: with `save-retrying` while
+   * Penpot keeps retrying it, otherwise with the failure code while the
+   * error remains. Recovery may discard unsaved changes. The Error `code`
+   * property tells the cases apart:
+   * `save-timeout`, `rolled-back`, `save-retrying`, or the failure code
+   * (`save-failed` unless the backend gave a more specific one).
+   */
+  waitForSave(timeout?: number): Promise<void>;
 }
 
 /**
@@ -1556,6 +1858,8 @@ export interface Ellipse extends ShapeBase {
  * ```
  */
 export interface EventsMap {
+  readonly workspacechange: WorkspaceContext;
+  readonly logout: void;
   /**
    * The `pagechange` event is triggered when the active page in the project is changed.
    */
@@ -1590,6 +1894,37 @@ export interface EventsMap {
    * The `contentsave` event will trigger after the file content is saved in the backend.
    */
   readonly contentsave: void;
+
+  /**
+   * The `contentrollback` event will trigger after the backend rejected some changes
+   * and the workspace undid them, together with the rest of their undo steps and any
+   * later change to the same file. Changes made by a plugin can be undone this way
+   * after the call that made them returned, so a plugin that relies on them should
+   * read the affected shapes again. The event fires once the undone data is in the
+   * workspace. When the workspace could not undo the changes in place, it reloads the
+   * file from the server first; the whole file then holds the server data, so shapes
+   * outside the listed ones may have changed too.
+   */
+  readonly contentrollback: ContentRollback;
+}
+
+/**
+ * What a rollback of rejected changes undid, as given to the `contentrollback` event.
+ */
+export interface ContentRollback {
+  /**
+   * Ids of the files that lost changes.
+   */
+  readonly fileIds: string[];
+  /**
+   * Ids of the pages the undone changes touched.
+   */
+  readonly pageIds: string[];
+  /**
+   * Ids of the page shapes the undone changes touched. A shape the undone changes
+   * created no longer exists; one they removed exists again.
+   */
+  readonly shapeIds: string[];
 }
 
 /**
@@ -1634,6 +1969,23 @@ export interface File extends PluginData {
    * The `revn` will change for every document update
    */
   readonly revn: number;
+
+  /**
+   * The features of the open file, sorted by name, e.g. `"components/v2"`
+   * or `"variants/v1"`. It also lists the features active in the session,
+   * such as `"render-wasm/v1"` when the new render engine (WebGL) draws the
+   * file. Each read returns a new array.
+   *
+   * Only `penpot.currentFile` answers it: for any other file, such as a
+   * library, or a `File` kept after the user opens another file, it is
+   * `null`.
+   *
+   * @example
+   * ```js
+   * const webgl = penpot.currentFile.features.includes('render-wasm/v1');
+   * ```
+   */
+  readonly features: string[] | null;
 
   /**
    * List all the pages for the current file
@@ -1978,7 +2330,9 @@ export interface FontsContext {
   readonly all: Font[];
 
   /**
-   * Finds a font by its unique identifier.
+   * Finds a font by its unique identifier. The font whose ID equals `id`,
+   * ignoring case, comes first; without one, the first font whose ID contains
+   * it.
    * @param id - The ID of the font to find.
    * @return Returns the `Font` object if found, otherwise `null`.
    *
@@ -1993,7 +2347,9 @@ export interface FontsContext {
   findById(id: string): Font | null;
 
   /**
-   * Finds a font by its name.
+   * Finds a font by its name. The font whose name equals `name`, ignoring
+   * case, comes first (`'Inter'` finds Inter, not Inter Tight); without one,
+   * the first font whose name contains it.
    * @param name - The name of the font to find.
    * @return Returns the `Font` object if found, otherwise `null`.
    *
@@ -2008,7 +2364,8 @@ export interface FontsContext {
   findByName(name: string): Font | null;
 
   /**
-   * Finds all fonts matching a specific ID.
+   * Finds all fonts matching a specific ID: every font whose ID contains `id`,
+   * ignoring case.
    * @param id - The ID to match against.
    * @return Returns an array of `Font` objects matching the provided ID.
    *
@@ -2021,7 +2378,8 @@ export interface FontsContext {
   findAllById(id: string): Font[];
 
   /**
-   * Finds all fonts matching a specific name.
+   * Finds all fonts matching a specific name: every font whose name contains
+   * `name`, ignoring case (`'Inter'` finds Inter and Inter Tight).
    * @param name - The name to match against.
    * @return Returns an array of `Font` objects matching the provided name.
    *
@@ -2669,6 +3027,12 @@ export interface Library extends PluginData {
   readonly components: LibraryComponent[];
 
   /**
+   * Deleted components, including individual deleted variants.
+   * Use a component's `restore()` method to restore it.
+   */
+  readonly deletedComponents: LibraryComponent[];
+
+  /**
    * A catalog of Design Tokens in the library.
    *
    * See `TokenCatalog` type to see usage.
@@ -2764,6 +3128,40 @@ export interface LibraryColor extends LibraryElement {
  */
 export interface LibraryComponent extends LibraryElement {
   /**
+   * The component annotation, or null when none is set.
+   * Set null to delete it. Text can contain at most 300 characters.
+   * Writing requires `library:write` permission and a live component in the
+   * current file's library.
+   */
+  annotation: string | null;
+
+  /**
+   * Duplicates this component and its main instance in the current file's library.
+   * Requires `library:write` permission. The component must not be deleted.
+   */
+  duplicate(): LibraryComponent;
+
+  /**
+   * Deletes this component and its main instance from the current file's library.
+   * Requires `library:write` permission. Does nothing if already deleted.
+   * Surviving copies keep their link so the component can be restored later.
+   */
+  remove(): void;
+
+  /**
+   * Restores this component if it has been deleted, including its main instance,
+   * in the current file's library.
+   * Leaves the current page, selection, zoom, and viewport unchanged.
+   * Requires `library:write` permission. Does nothing if already restored.
+   *
+   * @example
+   * ```js
+   * penpot.selection[0].component()?.restore();
+   * ```
+   */
+  restore(): void;
+
+  /**
    * Creates an instance of the component.
    * @return Returns a `Shape` object representing the instance of the component.
    *
@@ -2852,6 +3250,32 @@ export type LibraryContext = {
    * ```
    */
   readonly connected: Library[];
+
+  /**
+   * The library that supplies tokens to the current file.
+   * Defaults to the local library.
+   *
+   * Assign a connected library that has its own tokens to use it as the
+   * source. This copies its active themes and sets to the current file.
+   * Assign `local` to use the file's own tokens again. Themes and sets
+   * that don't exist in the local tokens are deactivated.
+   * Setting the source requires `content:write` permission and supports undo.
+   * Assigning the current source again keeps the active themes and sets.
+   *
+   * The catalog of an external `tokensSource` is read-only and reports the
+   * library's own active themes and sets. To change which ones are active
+   * in the current file, use `penpot.library.local.tokens`, which lists the
+   * tokens of the source.
+   *
+   * @example
+   * ```js
+   * const source = await penpot.library.connectLibrary('library-id');
+   * penpot.library.tokensSource = source;
+   * // Restore local tokens:
+   * penpot.library.tokensSource = penpot.library.local;
+   * ```
+   */
+  tokensSource: Library;
 
   /**
    * Retrieves a summary of available libraries that can be connected to.
@@ -3017,6 +3441,33 @@ export interface LibraryTypography extends LibraryElement {
    * ```
    */
   setFont(font: Font, variant?: FontVariant): void;
+}
+
+/**
+ * The Penpot instance URL and the current address in the app.
+ * Each read of `penpot.location` returns a new snapshot.
+ *
+ * Query params that carry secrets (`share-id`, any param ending in
+ * `token`, `secret` or `password`, and the OAuth params `request`,
+ * `code` and `state`) are left out of `params` and `href`.
+ */
+export interface PenpotLocation {
+  /**
+   * The public URL of the Penpot instance, ending in `/`,
+   * e.g. `"https://design.penpot.app/"`.
+   */
+  readonly baseUrl: string;
+  /**
+   * The URL of the current screen, e.g. the open file and page:
+   * `"https://design.penpot.app/?screen=workspace&team-id=…&file-id=…&page-id=…"`.
+   * Use it to link to what the user is looking at.
+   */
+  readonly href: string;
+  /**
+   * The query params of the current URL, e.g. `screen`, `team-id`,
+   * `file-id` and `page-id`. A param repeated in the URL keeps its last value.
+   */
+  readonly params: Record<string, string>;
 }
 
 /**
@@ -3200,7 +3651,9 @@ export interface Page extends PluginData {
   getShapeById(id: string): Shape | null;
 
   /**
-   * Finds all shapes on the page.
+   * Finds all shapes on the page, the page root (`page.root`) included.
+   * The root cannot be removed, so skip it before calling `remove()` on the
+   * results.
    * Optionally it gets a criteria object to search for specific criteria
    * @param criteria
    * @example
@@ -3456,15 +3909,19 @@ export interface PluginData {
   /**
    * Sets the plugin-specific data for the given key.
    *
+   * Non-null writes require a non-empty key containing only ASCII letters,
+   * digits, `.`, `_` or `-`. Existing keys remain readable and can be deleted.
+   * The value is required: `undefined` and omitted values are rejected.
+   *
    * @param key The key for which to set the data.
-   * @param value The data to set for the key.
+   * @param value The data to set, or null to delete the entry.
    *
    * @example
    * ```js
    * shape.setPluginData('exampleKey', 'exampleValue');
    * ```
    */
-  setPluginData(key: string, value: string): void;
+  setPluginData(key: string, value: string | null): void;
 
   /**
    * Retrieves all the keys for the plugin-specific data.
@@ -3497,16 +3954,24 @@ export interface PluginData {
   /**
    * Sets the shared plugin-specific data for the given namespace and key.
    *
+   * Non-null writes require a non-empty namespace and key containing only ASCII
+   * letters, digits, `.`, `_` or `-`. Existing names remain readable and can be deleted.
+   * The value is required: `undefined` and omitted values are rejected.
+   *
    * @param namespace The namespace for the shared data.
    * @param key The key for which to set the data.
-   * @param value The data to set for the key.
+   * @param value The data to set, or null to delete the entry.
    *
    * @example
    * ```js
    * shape.setSharedPluginData('exampleNamespace', 'exampleKey', 'exampleValue');
    * ```
    */
-  setSharedPluginData(namespace: string, key: string, value: string): void;
+  setSharedPluginData(
+    namespace: string,
+    key: string,
+    value: string | null,
+  ): void;
 
   /**
    * Retrieves all the keys for the shared plugin-specific data in the given namespace.
@@ -3981,6 +4446,15 @@ export interface ShapeBase extends PluginData {
   resetOverrides(): void;
 
   /**
+   * Applies this copy's overrides to its main component and synchronizes copies.
+   * Similar to the editor's "update main component" action.
+   * Requires `content:write` and `library:write` permissions.
+   * The shape must be a component copy head on the active page of the current file,
+   * outside any other component copy, with a main component that is not deleted.
+   */
+  updateMain(): void;
+
+  /**
    * Switch a VariantComponent copy to the nearest one that has the specified property value
    * @param pos The position of the property to update
    * @param value The new value of the property
@@ -4048,6 +4522,8 @@ export interface ShapeBase extends PluginData {
 
   /**
    * Generates an export from the current shape.
+   * With the WebGL renderer, rejects when the shape's page is not the
+   * open page. Rejects when the renderer returns an empty or invalid image.
    *
    * @example
    * ```js
@@ -4100,6 +4576,11 @@ export interface ShapeBase extends PluginData {
    * several tokens with the same name in different sets, the actual token applied
    * and the value set to the attributes will depend on which sets are active
    * (and will change if different sets or themes are activated later).
+   *
+   * NOTE that the per-side stroke width properties (`strokeWidthTop`,
+   * `strokeWidthRight`, `strokeWidthBottom`, `strokeWidthLeft`) are only valid on
+   * boards and rectangles. Applying one to any other shape raises a validation
+   * error. The uniform `strokeWidth` property is accepted on every shape.
    */
   applyToken(token: Token, properties?: TokenProperty[]): void;
 
@@ -4111,6 +4592,9 @@ export interface ShapeBase extends PluginData {
 
   /**
    * Removes the shape from its parent.
+   * The root shape of a page (`page.root`) cannot be removed: the call raises a
+   * validation error. To clear a page, remove the children of its root:
+   * `page.root.children.forEach((shape) => shape.remove())`.
    */
   remove(): void;
 
@@ -4164,8 +4648,8 @@ export interface Slide {
 }
 
 /**
- * Represents stroke properties in Penpot. You can add a stroke to any shape except for groups.
- * This interface includes properties for defining the color, style, width, alignment, and caps of a stroke.
+ * Stroke properties for any shape except groups.
+ * Literals apply strokeWidth before top/right/bottom/left widths.
  */
 export interface Stroke {
   /**
@@ -4190,9 +4674,33 @@ export interface Stroke {
    */
   strokeStyle?: 'solid' | 'dotted' | 'dashed' | 'mixed' | 'none' | 'svg';
   /**
-   * The optional width of the stroke.
+   * Reads the top width. Setting it selects simple mode and sets all four sides.
    */
   strokeWidth?: number;
+  /**
+   * Computed width mode: simple when all four effective widths match, multiple otherwise.
+   */
+  readonly strokeWidthType?: 'simple' | 'multiple';
+  /**
+   * Top side width; setting it preserves the other side widths.
+   * Boards and rectangles only; other shape types raise a validation error.
+   */
+  strokeWidthTop?: number;
+  /**
+   * Right side width; setting it preserves the other side widths.
+   * Boards and rectangles only; other shape types raise a validation error.
+   */
+  strokeWidthRight?: number;
+  /**
+   * Bottom side width; setting it preserves the other side widths.
+   * Boards and rectangles only; other shape types raise a validation error.
+   */
+  strokeWidthBottom?: number;
+  /**
+   * Left side width; setting it preserves the other side widths.
+   * Boards and rectangles only; other shape types raise a validation error.
+   */
+  strokeWidthLeft?: number;
   /**
    * The optional alignment of the stroke relative to the shape's boundary.
    */
@@ -4564,6 +5072,10 @@ export interface TokenBase {
    * several tokens with the same name in different sets, the actual token applied
    * and the value set to the attributes will depend on which sets are active
    * (and will change if different sets or themes are activated later).
+   *
+   * NOTE that the per-side stroke width properties are only valid on boards and
+   * rectangles; applying one to any other shape raises a validation error. The
+   * uniform `strokeWidth` property is accepted on every shape.
    */
   applyToShapes(shapes: Shape[], properties?: TokenProperty[]): void;
 
@@ -5221,10 +5733,12 @@ export type Token =
  */
 export interface TokenCatalog {
   /**
-   * Returns true if the tokens can be edited (it can't
-   * if the tokens of the file are in an external library).
-   * Note that even in this case, Themes and Sets status still
-   * can be changed and tokens can be applied to shapes.
+   * Returns true if the tokens in this catalog can be edited. Only the
+   * catalog of the current file (`penpot.library.local.tokens`) can be
+   * edited, and only when the file is its own tokens source.
+   * When the tokens come from an external library, the local catalog
+   * can still change the active themes and sets, and its tokens can
+   * still be applied to shapes.
    */
   readonly isEditableTokens: boolean;
 
@@ -5298,7 +5812,8 @@ export interface TokenSet {
   name: string;
 
   /**
-   * Indicates if the set is currently active.
+   * Indicates if the set is active in the file that owns this catalog.
+   * Only sets from `penpot.library.local.tokens` can be changed.
    */
   active: boolean;
 
@@ -5314,6 +5829,7 @@ export interface TokenSet {
 
   /**
    * Toggles the active status of this set.
+   * Only sets from `penpot.library.local.tokens` can be changed.
    */
   toggleActive(): void;
 
@@ -5398,12 +5914,14 @@ export interface TokenTheme {
   name: string;
 
   /**
-   * Indicates if the theme is currently active.
+   * Indicates if the theme is active in the file that owns this catalog.
+   * Only themes from `penpot.library.local.tokens` can be changed.
    */
   active: boolean;
 
   /**
    * Toggles the active status of this theme.
+   * Only themes from `penpot.library.local.tokens` can be changed.
    */
   toggleActive(): void;
 
@@ -5465,7 +5983,11 @@ type TokenDimensionProps =
   | 'y'
 
   // Stroke width
-  | 'strokeWidth';
+  | 'strokeWidth'
+  | 'strokeWidthTop'
+  | 'strokeWidthRight'
+  | 'strokeWidthBottom'
+  | 'strokeWidthLeft';
 
 /**
  * The properties that a FontFamilies token can be applied to.
@@ -5534,7 +6056,12 @@ type TokenSpacingProps =
 /**
  * The properties that a BorderWidth token can be applied to.
  */
-type TokenBorderWidthProps = 'strokeWidth';
+type TokenBorderWidthProps =
+  | 'strokeWidth'
+  | 'strokeWidthTop'
+  | 'strokeWidthRight'
+  | 'strokeWidthBottom'
+  | 'strokeWidthLeft';
 
 /**
  * The properties that a TextCase token can be applied to.
@@ -5689,7 +6216,10 @@ export interface Variants {
   currentValues(property: string): string[];
 
   /**
-   * Remove a property of the Variant
+   * Remove a property of the Variant. If several variants end up with the
+   * same values, the top one in the layers panel keeps them and each lower
+   * one gets a numbered value: a " (n)" suffix, or "(n)" when all its
+   * remaining values are empty.
    * @param pos The position of the property to remove
    */
   removeProperty(pos: number): void;
@@ -5757,4 +6287,5 @@ export interface Viewport {
 
 declare global {
   const penpot: Penpot;
+  const penpotMgmt: PenpotMgmt;
 }

@@ -13,7 +13,6 @@
    [app.common.schema :as sm]
    [app.common.spec :as us]
    [app.common.time :as ct]
-   [app.common.uri :as u]
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
@@ -125,9 +124,18 @@
                              (cond-> (and (not (uuid? session-pid))
                                           (uuid? token-pid))
                                (-> (assoc ::auth-type :token)
-                                   (assoc ::token-perms (set (::actoken/perms request #{})))))
+                                   (assoc ::token-perms (set (::actoken/perms request #{})))
+                                   (assoc ::token-type (::actoken/type request))))
                              (cond-> key-id
-                               (assoc ::auth-key-id key-id)))
+                               (assoc ::auth-key-id key-id))
+                             ;; Server-side only: request bodies cannot forge
+                             ;; it (qualified keys are stripped before the
+                             ;; merge). Upload maps are only trusted when they
+                             ;; arrive over multipart.
+                             (assoc ::is-multipart
+                                    (str/starts-with?
+                                     (str (yreq/get-header request "content-type"))
+                                     "multipart/")))
 
             data         (with-meta data
                            {::http/request request})
@@ -164,10 +172,12 @@
   [_ f mdata]
   (let [required-auth?      (::auth mdata true)
         required-auth-type  (::auth-type mdata)
+        required-token-type (::token-type mdata)
         required-perms      (into #{} (::perms mdata))]
     (fn [cfg params]
       (let [profile-id  (::profile-id params)
             auth-type   (::auth-type params)
+            token-type  (::token-type params)
             token-perms (set (::token-perms params #{}))]
         (cond
           (and required-auth? (not (uuid? profile-id)))
@@ -175,8 +185,13 @@
                     :code :authentication-required
                     :hint "authentication required for this endpoint")
 
-          (and (= required-auth-type :token)
-               (not= auth-type :token))
+          (or (and (= required-auth-type :token)
+                   (not= auth-type :token))
+              (and required-token-type
+                   (or (not= auth-type :token)
+                       (not= required-token-type token-type)))
+              (and (= token-type "mcp")
+                   (not= required-token-type "mcp")))
           (ex/raise :type :authorization
                     :code :token-auth-required
                     :hint "access token authentication required for this endpoint")
@@ -197,6 +212,13 @@
           :else
           (f cfg params))))))
 
+;; Only the methods that declare `::db/transaction true` get a transaction;
+;; every wrapper applied after this point in `wrap` runs outside it. That is
+;; the case of `wrap-audit`: the event is written after the command commits,
+;; so a failure there cannot roll the action back and the client gets an
+;; error over committed work. Making the transaction the default for every
+;; command, so the audit event can move inside it, is project P8 in TODO.md
+;; and is out of scope here.
 (defn- wrap-db-transaction
   [_ f mdata]
   (if (::db/transaction mdata)
@@ -206,9 +228,9 @@
 
 (defn- wrap-audit
   [_ f mdata]
-  (if (or (contains? cf/flags :webhooks)
-          (contains? cf/flags :audit-log)
-          (contains? cf/flags :telemetry))
+  (if (or cf/webhooks-enabled?
+          cf/audit-persist?
+          cf/telemetry-enabled?)
     (if-not (::audit/skip mdata)
       (fn [cfg params]
         (let [result (f cfg params)]
@@ -217,6 +239,30 @@
           result))
       f)
     f))
+
+(defn- change-type
+  "Returns the keyword naming the change type when the failing parameter is
+  nested under `:changes` in an explainer path, or nil otherwise."
+  [path]
+  (when-let [idx (first (keep-indexed #(when (= :changes %2) %1) path))]
+    (->> (drop (inc idx) path)
+         (drop-while #(not (keyword? %)))
+         first)))
+
+(defn- validation-hint
+  "Builds the stable hint of a `:params-validation` error. Reports group by
+  this hint, so it names the method and the failing parameter or change type
+  and never carries a value."
+  [mdata explain]
+  (let [method (some-> (::sv/name mdata) name)
+        path   (or (some-> explain :errors first :in)
+                   (some-> explain first :in))
+        tag    (or (some-> (change-type path) name)
+                   (some->> path (filter keyword?) first name))]
+    (cond
+      (nil? method) "invalid request parameters"
+      (nil? tag)    (str "invalid params for " method)
+      :else         (str "invalid params for " method " (" tag ")"))))
 
 (defn- wrap-params-validation
   [_ f mdata]
@@ -228,13 +274,28 @@
       (fn [cfg params]
         (let [request-params (-> params meta ::http/request :params decode)]
           (if (validate request-params)
-            (let [result (f cfg (merge params (d/without-qualified request-params)))]
-              (if (instance? clojure.lang.IObj result)
-                (vary-meta result assoc :encode/json encode)
-                result))
-            (ex/raise :type :validation
-                      :code :params-validation
-                      ::sm/explain (explain request-params))))))
+            (let [merged (merge params (d/without-qualified request-params))]
+              ;; Upload temp files are created server-side by the multipart
+              ;; parser, so an upload map smuggled in a transit/JSON body can
+              ;; point :path at any internal server file. Methods declare
+              ;; their upload keys with ::multipart-only-params and they are
+              ;; only accepted when ::is-multipart arrived server-side with
+              ;; the request (request bodies cannot forge qualified keys).
+              (when (some #(and (contains? merged %)
+                                (not (::is-multipart merged)))
+                          (::multipart-only-params mdata))
+                (ex/raise :type :validation
+                          :code :params-validation
+                          :hint "upload requires multipart"))
+              (let [result (f cfg merged)]
+                (if (instance? clojure.lang.IObj result)
+                  (vary-meta result assoc :encode/json encode)
+                  result)))
+            (let [explain (explain request-params)]
+              (ex/raise :type :validation
+                        :code :params-validation
+                        :hint (validation-hint mdata explain)
+                        ::sm/explain explain))))))
     f))
 
 
@@ -245,6 +306,45 @@
   "Invalidates all organization-SSO authorization cache entries for the given organization-id."
   [organization-id]
   (cache/invalidate-if organization-sso-auth-cache #(= (:organization-id %) organization-id)))
+
+(defonce ^:private organization-sso-exception-access-cache
+  (cache/create :expire "15m" :max-size 1024))
+
+(defn invalidate-organization-sso-cache-for-profile
+  "Invalidates the organization-SSO authorization cache entries of one profile
+  in one organization, so its next request is checked against Nitrate again.
+  Used when the profile leaves the organization's SSO exceptions list, or the
+  organization itself."
+  [organization-id profile-id]
+  (cache/invalidate organization-sso-exception-access-cache [profile-id organization-id])
+  (cache/invalidate-if organization-sso-auth-cache
+                       #(and (= (:organization-id %) organization-id)
+                             (= (:profile-id %) profile-id))))
+
+(defn- submit-sso-exception-access-event
+  "Records that a profile on the organization's SSO exceptions list reached the
+  organization's teams and files without SSO. It is recorded once per profile
+  and organization every 15 minutes rather than on every request. A failure
+  to record is logged, does not block the request, and is retried on the
+  next request."
+  [cfg request profile-id organization-id team-id]
+  (cache/get organization-sso-exception-access-cache [profile-id organization-id]
+             (fn [_]
+               (try
+                 (audit/submit cfg {:type "action"
+                                    :name "organization-sso-exception-access"
+                                    :profile-id profile-id
+                                    :ip-addr (inet/parse-request request)
+                                    :props (d/without-nils
+                                            {:organization-id organization-id
+                                             :team-id team-id})
+                                    :context (audit/prepare-context-from-request request)})
+                 true
+                 (catch Throwable cause
+                   (l/error :hint "unable to record organization SSO exception access"
+                            :organization-id (str organization-id)
+                            :cause cause)
+                   nil)))))
 
 (defn- wrap-nitrate-sso
   "Enforce Nitrate organization SSO authentication for RPC handlers.
@@ -305,12 +405,17 @@
                                                                 (when file-id
                                                                   (:id (teams/get-team-for-file cfg file-id))))
                                    request                  (-> (meta params) (get ::http/request))
-                                   {:keys [authorized sso]} (if organization-id
-                                                              (nitrate/sso-session-authorized? cfg organization-id nil request)
-                                                              (nitrate/sso-session-authorized? cfg nil team-id request))
+                                   {:keys [authorized sso exception]}
+                                   (if organization-id
+                                     (nitrate/sso-session-authorized? cfg organization-id nil profile-id request)
+                                     (nitrate/sso-session-authorized? cfg nil team-id profile-id request))
                                    entry                    {:authorized      authorized
                                                              :organization-id (or (:organization-id sso) organization-id)
-                                                             :team-id         team-id}]
+                                                             :team-id         team-id
+                                                             :profile-id      profile-id}]
+                               (when exception
+                                 (submit-sso-exception-access-event cfg request profile-id
+                                                                    (:organization-id entry) team-id))
                                (when authorized
                                  (cache/get organization-sso-auth-cache cache-key (constantly entry)))
                                entry))]
@@ -338,6 +443,28 @@
     (wrap-params-validation cfg $ mdata)
     (wrap-authentication cfg $ mdata)))
 
+(defn- wrap-shared-key-authorization
+  "Authorizes a shared-key caller against the method's `::allowed-shared-keys`.
+
+  A management method declares the shared-key ids allowed to call it with
+  `::allowed-shared-keys`. When the metadata is absent any configured shared key is
+  accepted, preserving the previous behavior. When it is present and empty no
+  key is accepted."
+  [_ f mdata]
+  (if (contains? mdata ::allowed-shared-keys)
+    (let [allowed-keys (::allowed-shared-keys mdata)]
+      (fn [cfg params]
+        (if (contains? allowed-keys (::auth-key-id params))
+          (f cfg params)
+          (do
+            (l/wrn :hint "shared key is not allowed for this method"
+                   :handler-name (::handler-name params)
+                   :key-id (::auth-key-id params))
+            (ex/raise :type :authorization
+                      :code :shared-key-not-allowed
+                      :hint "shared key is not allowed for this method")))))
+    f))
+
 (defn- wrap-management
   [cfg f mdata]
   (as-> f $
@@ -348,7 +475,10 @@
     (wrap-audit cfg $ mdata)
     (wrap-nitrate-sso cfg $ mdata)
     (wrap-params-validation cfg $ mdata)
-    (wrap-authentication cfg $ mdata)))
+    (wrap-authentication cfg $ mdata)
+    ;; Outermost on purpose: a denied key never opens a transaction,
+    ;; validates params or runs the method body.
+    (wrap-shared-key-authorization cfg $ mdata)))
 
 (defn- process-method
   [cfg wrap-fn [f mdata]]
@@ -380,6 +510,7 @@
           'app.rpc.commands.files-update
           'app.rpc.commands.files-snapshot
           'app.rpc.commands.files-thumbnails
+          'app.rpc.commands.jobs
           'app.rpc.commands.ldap
           'app.rpc.commands.management
           'app.rpc.commands.media
@@ -426,7 +557,9 @@
 (defn- resolve-management-methods
   [cfg]
   (let [cfg  (assoc cfg ::module "management" ::type "command" ::metrics-id :rpc-management-timing)
-        mods (cond->> (list 'app.rpc.management.exporter)
+        mods (cond->> (list 'app.rpc.management.exporter
+                            'app.rpc.management.jobs
+                            'app.rpc.management.files)
                (contains? cf/flags :admin-console)
                (cons 'app.rpc.management.nitrate))]
 
@@ -482,42 +615,40 @@
 
 (defmethod ig/init-key ::routes
   [_ {:keys [::methods ::management-methods ::setup/shared-keys] :as cfg}]
+  ["/api"
+   ["/management"
+    ["/methods/:method-name"
+     {:middleware [[mw/shared-key-auth shared-keys]
+                   [session/authz cfg]]
+      :handler (make-rpc-handler management-methods)}]
 
-  (let [public-uri (cf/get :public-uri)]
-    ["/api"
-     ["/management"
-      ["/methods/:method-name"
-       {:middleware [[mw/shared-key-auth shared-keys]
-                     [session/authz cfg]]
-        :handler (make-rpc-handler management-methods)}]
+    (doc/routes :methods management-methods
+                :label "management"
+                :base-uri (cf/get-public-uri "api/management")
+                :description "MANAGEMENT API")]
 
-      (doc/routes :methods management-methods
-                  :label "management"
-                  :base-uri (u/join public-uri "/api/management")
-                  :description "MANAGEMENT API")]
+   ["/main"
+    ["/methods/:method-name"
+     {:middleware [[mw/cors]
+                   [sec/client-header-check]
+                   [session/authz cfg]
+                   [actoken/authz (assoc cfg ::actoken/allow-mcp true)]]
+      :handler (make-rpc-handler methods)}]
 
-     ["/main"
-      ["/methods/:method-name"
-       {:middleware [[mw/cors]
-                     [sec/client-header-check]
-                     [session/authz cfg]
-                     [actoken/authz cfg]]
-        :handler (make-rpc-handler methods)}]
+    (doc/routes :methods methods
+                :label "main"
+                :base-uri (cf/get-public-uri "api/main")
+                :description "MAIN API")]
 
-      (doc/routes :methods methods
-                  :label "main"
-                  :base-uri (u/join public-uri "/api/main")
-                  :description "MAIN API")]
+   ;; BACKWARD COMPATIBILITY
+   ["/_doc" {:handler (redirect (cf/get-public-uri "api/main/doc"))}]
+   ["/doc" {:handler (redirect (cf/get-public-uri "api/main/doc"))}]
+   ["/openapi" {:handler (redirect (cf/get-public-uri "api/main/doc/openapi"))}]
+   ["/openapi.join" {:handler (redirect (cf/get-public-uri "api/main/doc/openapi.json"))}]
 
-     ;; BACKWARD COMPATIBILITY
-     ["/_doc" {:handler (redirect (u/join public-uri "/api/main/doc"))}]
-     ["/doc" {:handler (redirect (u/join public-uri "/api/main/doc"))}]
-     ["/openapi" {:handler (redirect (u/join public-uri "/api/main/doc/openapi"))}]
-     ["/openapi.join" {:handler (redirect (u/join public-uri "/api/main/doc/openapi.json"))}]
-
-     ["/rpc/command/:method-name"
-      {:middleware [[mw/cors]
-                    [sec/client-header-check]
-                    [session/authz cfg]
-                    [actoken/authz cfg]]
-       :handler (make-rpc-handler methods)}]]))
+   ["/rpc/command/:method-name"
+    {:middleware [[mw/cors]
+                  [sec/client-header-check]
+                  [session/authz cfg]
+                  [actoken/authz (assoc cfg ::actoken/allow-mcp true)]]
+     :handler (make-rpc-handler methods)}]])

@@ -9,14 +9,17 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.changes :as cfc]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.files.variant :as cfv]
    [app.common.geom.matrix :as gmt]
+   [app.common.geom.modifiers :as gm]
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes :as gsh]
    [app.common.geom.shapes.common :as gco]
+   [app.common.geom.shapes.text :as gst]
    [app.common.logging :as log]
    [app.common.logic.shapes :as cls]
    [app.common.logic.variant-properties :as clvp]
@@ -27,6 +30,7 @@
    [app.common.types.container :as ctn]
    [app.common.types.file :as ctf]
    [app.common.types.library :as ctl]
+   [app.common.types.modifiers :as ctm]
    [app.common.types.page :as ctp]
    [app.common.types.pages-list :as ctpl]
    [app.common.types.path.segment :as segment]
@@ -36,6 +40,7 @@
    [app.common.types.shape.layout :as ctsl]
    [app.common.types.text :as txt]
    [app.common.types.token :as cto]
+   [app.common.types.token-values :as cttv]
    [app.common.types.typography :as cty]
    [app.common.types.variant :as ctv]
    [app.common.uuid :as uuid]
@@ -49,12 +54,27 @@
 (def log-shape-ids #{})
 (def log-container-ids #{})
 
-(def updatable-attrs
-  (->> (keys ctk/sync-attrs)
-       ;; We don't update the flex-child attrs
-       (remove ctk/swap-keep-attrs)
-       ;; We don't do automatic update of the `layout-grid-cells` property.
-       (remove #(= :layout-grid-cells %))))
+(defn- with-own-text-size
+  "`origin-shape` resized to the size of `dest-shape` on each axis that
+  the copy's content sets (see `gst/grows-width?` and `gst/grows-height?`),
+  when the copy overrides its content. That size comes from the content,
+  so the main's size is not a change to sync, but the copy still follows
+  the main's position, rotation and other axis. `dest-shape` must carry
+  the grow type the copy ends with after the sync.
+  Any touch of :content-group counts, also one that does not change the
+  layout, such as a fill."
+  [origin-shape dest-shape]
+  (let [own? (and (cfh/text-shape? dest-shape)
+                  (ctk/touched-group? dest-shape :content-group))
+        width  (when (and own? (gst/grows-width? dest-shape)) (:width dest-shape))
+        height (when (and own? (gst/grows-height? dest-shape)) (:height dest-shape))]
+    (if (or width height)
+      (gsh/transform-shape origin-shape (ctm/change-size origin-shape width height))
+      origin-shape)))
+
+;; Flex-child layout attrs synced between main and copy (interactions are only kept on swap)
+(def ^:private flex-child-attrs
+  (disj ctk/swap-keep-attrs :interactions))
 
 (defn enabled-shape?
   [id container]
@@ -101,7 +121,6 @@
 (declare update-grid-copy-attrs)
 (declare update-flex-child-main-attrs)
 (declare update-flex-child-copy-attrs)
-(declare reposition-shape)
 (declare make-change)
 
 (defn pretty-file
@@ -241,7 +260,7 @@
   ([changes objects file-id component-id position page libraries old-id parent-id frame-id params]
    (generate-instantiate-component changes objects file-id component-id position page libraries old-id parent-id frame-id {} params))
   ([changes objects file-id component-id position page libraries old-id parent-id frame-id ids-map
-    {:keys [force-frame?]
+    {:keys [force-frame? swap-slot]
      :or {force-frame? false}}]
 
    (let [component     (ctf/get-component libraries file-id component-id)
@@ -257,6 +276,15 @@
          parent-id     (d/nilv (:id parent) parent-id)
          frame-id      (d/nilv (:frame-id parent) frame-id)
 
+         parent-in-component? (and (some? parent) (ctn/in-any-component? objects parent))
+
+         ;; A copy created by a swap keeps the slot of the shape it
+         ;; replaces. Set it from the start, so the validation below sees
+         ;; the copy complete
+         set-swap-slot #(cond-> %
+                          (nil? (ctk/get-swap-slot %))
+                          (ctk/set-swap-slot swap-slot))
+
          [new-shape new-shapes]
          (ctn/make-component-instance page
                                       component
@@ -269,16 +297,20 @@
                                         force-frame?
                                         (assoc :force-frame-id frame-id)))
 
+         new-shape     (set-swap-slot new-shape)
+
          first-shape
-         (cond-> (first new-shapes)
+         (cond-> (set-swap-slot (first new-shapes))
            (not (nil? parent-id))
            (assoc :parent-id parent-id)
            (and (not (nil? parent)) (= :frame (:type parent)))
            (assoc :frame-id (:id parent))
            (and (not (nil? parent)) (not= :frame (:type parent)))
            (assoc :frame-id (:frame-id parent))
-           (and (not (nil? parent)) (ctn/in-any-component? objects parent))
+           parent-in-component?
            (dissoc :component-root)
+           (and (some? parent) (not parent-in-component?))
+           (assoc :component-root true)
            (and (nil? parent) (not (nil? frame-id)))
            (assoc :frame-id frame-id))
 
@@ -290,8 +322,11 @@
          duplicated-parent?
          (->> ids-map vals (some #(= % (:parent-id first-shape))))
 
+         grid-parent?
+         (and (ctsl/grid-layout? objects (:parent-id first-shape)) (not duplicated-parent?))
+
          changes
-         (if (and (ctsl/grid-layout? objects (:parent-id first-shape)) (not duplicated-parent?))
+         (if grid-parent?
            (let [target-cell (-> position meta :cell)
 
                  [row column]
@@ -313,7 +348,25 @@
          changes
          (reduce #(pcb/add-object %1 %2 {:ignore-touched true})
                  changes
-                 (rest new-shapes))]
+                 (rest new-shapes))
+
+         ;; A copy nested inside another component can't be validated on
+         ;; its own, as the validator needs the context of its ancestors.
+         ;; Validate the root of the enclosing instance instead, which also
+         ;; checks the parents that may change (e.g. layouts)
+         ids-to-validate (if (ctk/instance-root? first-shape)
+                           (cond-> [(:id first-shape)]
+                             grid-parent?
+                             (conj (:parent-id first-shape)))
+                           (ctn/get-all-instance-roots objects [(:parent-id first-shape)]))
+
+         changes (if (seq ids-to-validate)
+                   (pcb/validate-shapes changes
+                                        (:id page)
+                                        ids-to-validate
+                                        (str "generate-instantiate-component: " component-id
+                                             " under parent-id" (or parent-id " root")))
+                   changes)]
 
      [new-shape changes])))
 
@@ -364,10 +417,18 @@
   [changes file container libraries shape-id]
   (log/trace :msg "  -> advance-nesting-level")
   (let [detached-ids (atom #{})
-        children  (cfh/get-children-with-self (:objects container) shape-id)  ;; TODO: this function should be refactored to be a recursive tree traversal.
-        skip-near (fn [changes shape]                                         ;;       this way we could shake the tree more easily when detaching shapes
-                    (shape-log :trace (:id shape) container                   ;;       and perhaps even allow to recover nested instances that have been
-                               :msg "     * advancing" :shape-id (:id shape)) ;;       swapped and so we can access the main instance again.
+        ;; Nested heads swapped in this copy, and their descendants, already
+        ;; point to the swapped-in main, so they must not be advanced
+        children  (let [objects       (:objects container)
+                        swapped-head? #(let [shape (get objects %)]
+                                         (and (ctk/instance-head? shape)
+                                              (some? (ctk/get-swap-slot shape))))]
+                    (->> (cfh/get-children-ids objects shape-id {:ignore-children-fn swapped-head?})
+                         (cons shape-id)
+                         (map (d/getf objects))))
+        skip-near (fn [changes shape]
+                    (shape-log :trace (:id shape) container
+                               :msg "     * advancing" :shape-id (:id shape))
                     (if (contains? @detached-ids (:id shape))
                       (do (log/trace :msg "       (detached)")
                           changes)
@@ -423,9 +484,13 @@
      (prepare-restore-component changes library-data component-id page nil nil nil nil)))
 
   ([changes library-data component-id page position old-id parent-id frame-id]
-   (let [library-data      (or (pcb/get-library-data changes) library-data)
+   (let [library-data      (if (pcb/has-library-data? changes)
+                             (pcb/get-library-data changes)
+                             library-data)
          component         (ctkl/get-deleted-component library-data component-id)
-         objects           (or (pcb/get-objects changes) (:objects page))
+         objects           (if (pcb/has-objects? changes)
+                             (pcb/get-objects changes)
+                             (:objects page))
          parent            (get objects parent-id)
          main-inst         (get-in component [:objects (:main-instance-id component)])
          inside-component? (some? (ctn/get-instance-root (:objects page) parent))
@@ -456,6 +521,7 @@
                              (assoc :component-root true))
 
          restoring-into-parent (get objects (:parent-id first-shape))
+         into-variant?         (ctk/is-variant-container? restoring-into-parent)
 
          changes           (-> changes
                                (pcb/with-page page)
@@ -474,9 +540,16 @@
                                       (nil? restoring-into-parent)))
                              (clvp/generate-make-shapes-no-variant [first-shape])
                              ;; Add variant info and rename when restoring into a variant-container
-                             (ctk/is-variant-container? restoring-into-parent)
-                             (clvp/generate-make-shapes-variant [first-shape] restoring-into-parent))]
-     {:changes (pcb/restore-component changes component-id (:id page) minusdelta)
+                             into-variant?
+                             (clvp/generate-make-shapes-variant [first-shape] restoring-into-parent))
+         changes           (cond-> (pcb/restore-component changes component-id (:id page) minusdelta)
+                             ;; generate-make-shapes-variant does not validate, so validate the
+                             ;; container with the restored component inside
+                             into-variant?
+                             (pcb/validate-shapes (:id page)
+                                                  [(:id restoring-into-parent)]
+                                                  (str "prepare-restore-component: " component-id)))]
+     {:changes changes
       :shape (first moved-shapes)})))
 
 ;; ---- General library synchronization functions ----
@@ -573,15 +646,19 @@
     (container-log :debug (:id container) :msg "Sync page in local file" :page-id (:id container))
     (container-log :debug (:id container) :msg "Sync component in local library" :component-id (:id container)))
 
-  (let [linked-shapes (->> (vals (:objects container))
-                           (filter #(uses-assets? asset-type asset-id % library-id)))]
+  (let [objects       (:objects container)
+        ;; Deepest first, so a copy places its swapped children after their own sync
+        linked-shapes (->> (vals objects)
+                           (filter #(uses-assets? asset-type asset-id % library-id))
+                           (sort-by #(- (count (cfh/get-parent-ids objects (:id %))))))]
     (loop [shapes (seq linked-shapes)
            changes (-> changes
                        (pcb/with-container container)
-                       (pcb/with-objects (:objects container)))]
+                       (pcb/with-objects objects))]
       (if-let [shape (first shapes)]
         (recur (next shapes)
-               (let [objects' (pcb/get-objects changes)
+               (let [changes  (pcb/apply-changes-local changes)
+                     objects' (pcb/get-objects changes)
                      shape'   (get objects' (:id shape))]
                  ;; The shape could have been deleted in previous changes, if this nested component
                  ;; comes from components-v1 era or if there has been some error with the swap slot.
@@ -590,7 +667,7 @@
                    (generate-sync-shape asset-type
                                         changes
                                         library-id
-                                        container
+                                        (assoc container :objects objects')
                                         shape'
                                         libraries
                                         current-file-id)
@@ -828,7 +905,8 @@
                                                 root-inst
                                                 root-main
                                                 reset?
-                                                initial-root?)
+                                                initial-root?
+                                                nil)
 
           ;; If the component is not found, because the master component has been
           ;; deleted or the library unlinked, do nothing.
@@ -862,8 +940,88 @@
             (recur shape-inst' next-data component')
             nil))))))
 
+(defn- geometry-sync-delta
+  "Offset the sync applies to the top-left of `dest-shape` when it copies the
+  geometry of `origin-shape`."
+  [dest-shape origin-shape dest-root origin-root]
+  (gpt/subtract (grc/rect->point (:selrect (ctk/reposition-shape origin-shape origin-root dest-root)))
+                (grc/rect->point (:selrect dest-shape))))
+
+(defn- follow-parent-modifiers
+  "Modifiers that make `child` follow the change of its parent from
+  `parent-before` to `parent-after`, through the child constraints."
+  [child parent-before parent-after]
+  (let [sr-before (:selrect parent-before)
+        sr-after  (:selrect parent-after)
+        modifiers (-> (ctm/empty)
+                      (ctm/resize (gpt/point (/ (:width sr-after) (max 0.01 (:width sr-before)))
+                                             (/ (:height sr-after) (max 0.01 (:height sr-before))))
+                                  (first (:points parent-before))
+                                  (:transform parent-before)
+                                  (:transform-inverse parent-before))
+                      (ctm/move (gpt/subtract (first (:points parent-after))
+                                              (first (:points parent-before)))))]
+    ;; A move doesn't need the constraints
+    (if (or (ctm/empty? modifiers) (ctm/only-move? modifiers))
+      modifiers
+      (gsh/calc-child-modifiers parent-before child modifiers false
+                                (:points child)
+                                (:points parent-before)
+                                (delay (:points parent-after))))))
+
+(defn- follow-parent-modif-tree
+  "Modifiers that make `child` and its children follow the change of the
+  parent of `child` from `parent-before` to `parent-after`, each one through
+  its own constraints."
+  [objects child parent-before parent-after]
+  (let [modifiers (follow-parent-modifiers child parent-before parent-after)]
+    (if (ctm/empty? modifiers)
+      {}
+      (gm/set-objects-modifiers {(:id child) {:modifiers modifiers}}
+                                (select-keys objects (cfh/get-children-ids-with-self objects (:id child)))))))
+
+(defn- resize-with-parent
+  "Resizes `shape` the way its constraints do when its parent changes from
+  `parent-before` to `parent-after`, keeping its top-left."
+  [shape parent-before parent-after]
+  (let [modifiers (follow-parent-modifiers shape parent-before parent-after)]
+    (if (ctm/empty? modifiers)
+      shape
+      (let [shape' (gsh/transform-shape shape modifiers)]
+        (gsh/move shape' (gpt/subtract (grc/rect->point (:selrect shape))
+                                       (grc/rect->point (:selrect shape'))))))))
+
+(defn- update-geometry-untouched
+  "Applies `update-fn` to the shapes without marking them touched."
+  [changes ids update-fn container]
+  (pcb/concat-changes
+   changes
+   (-> (pcb/empty-changes)
+       (pcb/with-container container)
+       (pcb/with-objects (:objects container))
+       (pcb/update-shapes ids update-fn {:ignore-touched true}))))
+
+(defn generate-follow-parent
+  "Makes `child` and its children follow the change of the parent of `child`
+  from `parent-before` to `parent-after`, each one through its own
+  constraints, without marking them touched. `delta-fn`, if given, receives
+  `child` after that and returns the offset to move the subtree by."
+  [changes container child parent-before parent-after delta-fn]
+  (let [objects    (:objects container)
+        modif-tree (follow-parent-modif-tree objects child parent-before parent-after)
+        follow     #(gsh/transform-shape % (dm/get-in modif-tree [(:id %) :modifiers]))
+        delta      (if delta-fn (delta-fn (follow child)) (gpt/point 0 0))]
+    (cond-> changes
+      (or (seq modif-tree) (not (gpt/almost-zero? delta)))
+      (update-geometry-untouched (cfh/get-children-ids-with-self objects (:id child))
+                                 #(gsh/move (follow %) delta)
+                                 container))))
+
 (defn- generate-sync-shape-direct-recursive
-  [changes container shape-inst component library file libraries shape-main root-inst root-main reset? initial-root?]
+  "Syncs `shape-inst` and its children from `shape-main`. `parent-change` is
+  the geometry of the parent of `shape-inst` before and after the sync, or
+  nil."
+  [changes container shape-inst component library file libraries shape-main root-inst root-main reset? initial-root? parent-change]
   (shape-log :debug (:id shape-inst) container
              :msg "Sync shape direct recursive"
              :shape-inst (str (:name shape-inst) " " (pretty-uuid (:id shape-inst)))
@@ -875,6 +1033,19 @@
     (let [omit-touched?        (not reset?)
           clear-remote-synced? (and initial-root? reset?)
           set-remote-synced?   (and (not initial-root?) reset?)
+          geometry-kept?       (and omit-touched?
+                                    (ctk/touched-group? shape-inst :geometry-group))
+          main-geometry        (ctk/reposition-shape shape-main root-main root-inst)
+          follow-modifiers     (when (and geometry-kept? (some? parent-change))
+                                 (let [[parent-before parent-after] parent-change]
+                                   (follow-parent-modifiers shape-inst parent-before parent-after)))
+          shape-after          (cond
+                                 (not geometry-kept?)   main-geometry
+                                 (some? follow-modifiers) (gsh/transform-shape shape-inst follow-modifiers)
+                                 :else                  shape-inst)
+          ;; Offset between where the sync leaves shape-inst and where the main puts it
+          main-gap             (gpt/subtract (grc/rect->point (:selrect shape-after))
+                                             (grc/rect->point (:selrect main-geometry)))
           changes
           (cond-> changes
             :always
@@ -884,6 +1055,11 @@
                           root-main
                           container
                           omit-touched?)
+
+            (and (some? follow-modifiers) (not (ctm/empty? follow-modifiers)))
+            (update-geometry-untouched [(:id shape-inst)]
+                                       #(gsh/transform-shape % follow-modifiers)
+                                       container)
 
             (ctsl/flex-layout? shape-main)
             (update-flex-child-copy-attrs shape-main
@@ -958,15 +1134,20 @@
                                                        root-inst
                                                        root-main
                                                        reset?
-                                                       initial-root?))
+                                                       initial-root?
+                                                       [shape-inst shape-after]))
 
           swapped (fn [changes child-inst child-main]
                     (shape-log :trace (:id child-inst) container
                                :msg "Match slot"
                                :child-inst (str (:name child-inst) " " (pretty-uuid (:id child-inst)))
                                :child-main (str (:name child-main) " " (pretty-uuid (:id child-main))))
-                    ;; For now we don't make any sync here.
-                    changes)
+                    ;; A swapped child follows its parent and, if the user didn't move it,
+                    ;; goes to the place of the slot's occupant in the main
+                    (generate-follow-parent changes container child-inst shape-inst shape-after
+                                            (when-not (ctk/touched-group? child-inst :geometry-group)
+                                              #(gpt/add (geometry-sync-delta % child-main root-inst root-main)
+                                                        main-gap))))
 
           moved (fn [changes child-inst child-main]
                   (shape-log :trace (:id child-inst) container
@@ -1032,26 +1213,69 @@
 
         initial-root?  (:component-root shape-inst)
 
+        ;; The component name is normalized (path separators with one space at
+        ;; each side), so the name synced to the main instance root must be
+        ;; normalized too. Otherwise the root would not match the component's
+        ;; path+name and the file would fail :invalid-main-instance-name.
+        rename?        (and (some? component)
+                            (contains? (:touched shape-inst) :name-group))
+        original-name  (:name shape-inst)
+        clean-name     (when rename?
+                         (cpn/clean-path original-name))
+        shape-inst     (cond-> shape-inst
+                         (some? clean-name)
+                         (assoc :name clean-name))
+
         root-inst      shape-inst
         root-main      (ctf/get-component-root library component)
 
-        changes        (cond-> changes
-                         (and component (contains? (:touched shape-inst) :name-group))
-                         (generate-rename-component (:component-id shape-inst) (:name shape-inst) library))]
+        ;; When the synced shape is itself the component's main instance root,
+        ;; `find-remote-shape` returns nil and the recursive sync never reaches
+        ;; it, so it must be renamed explicitly to keep it matching the
+        ;; component's path+name.
+        main-root?     (and (some? component)
+                            (= (:id shape-inst) (:main-instance-id component)))
 
-    (if component
-      (generate-sync-shape-inverse-recursive changes
-                                             container
-                                             shape-inst
-                                             component
-                                             library
-                                             file
-                                             libraries
-                                             shape-main
-                                             root-inst
-                                             root-main
-                                             initial-root?)
-      changes)))
+        changes        (cond-> changes
+                         (some? clean-name)
+                         (generate-rename-component (:component-id shape-inst) clean-name library))
+
+        changes        (if component
+                         (generate-sync-shape-inverse-recursive changes
+                                                                container
+                                                                shape-inst
+                                                                component
+                                                                library
+                                                                file
+                                                                libraries
+                                                                shape-main
+                                                                root-inst
+                                                                root-main
+                                                                initial-root?)
+                         changes)
+
+        changes        (cond-> changes
+                         (and (some? clean-name)
+                              main-root?
+                              (not= clean-name original-name))
+                         (-> (update :redo-changes conj
+                                     (make-change container
+                                                  {:type :mod-obj
+                                                   :id (:id shape-inst)
+                                                   :local-change? true
+                                                   :operations [{:type :set
+                                                                 :attr :name
+                                                                 :val clean-name}]}))
+                             (update :undo-changes conj
+                                     (make-change container
+                                                  {:type :mod-obj
+                                                   :id (:id shape-inst)
+                                                   :local-change? true
+                                                   :operations [{:type :set
+                                                                 :attr :name
+                                                                 :val original-name}]}))))]
+
+    changes))
 
 (defn- generate-sync-shape-inverse-recursive
   [changes container shape-inst component library file libraries shape-main root-inst root-main initial-root?]
@@ -1280,9 +1504,9 @@
                                                          (:id parent-shape)))
 
         update-new-shape (fn [new-shape original-shape]
-                           (let [new-shape (reposition-shape new-shape
-                                                             root-main
-                                                             root-instance)]
+                           (let [new-shape (ctk/reposition-shape new-shape
+                                                                 root-main
+                                                                 root-instance)]
                              (cond-> new-shape
                                (= (:id original-shape) (:id component-shape))
                                (assoc :frame-id (if (= (:type parent-shape) :frame)
@@ -1334,6 +1558,12 @@
                                                       container
                                                       {:type :reg-objects
                                                        :shapes all-parents}))
+        ;; Conj reg before the deletions, so undo recalculates the parents
+        ;; after removing the shapes.
+        changes' (update changes' :undo-changes conj (make-change
+                                                      container
+                                                      {:type :reg-objects
+                                                       :shapes all-parents}))
         changes' (reduce del-obj-change changes' new-shapes)]
 
     (if (and (ctk/touched-group? parent-shape :shapes-group) omit-touched?)
@@ -1357,9 +1587,9 @@
                                                (:id component-parent-shape)))
 
         update-new-shape (fn [new-shape _original-shape]
-                           (reposition-shape new-shape
-                                             root-instance
-                                             root-main))
+                           (ctk/reposition-shape new-shape
+                                                 root-instance
+                                                 root-main))
 
         update-original-shape (fn [original-shape new-shape]
                                 (assoc original-shape
@@ -1440,6 +1670,12 @@
         changes' (update changes' :redo-changes conj {:type :reg-objects
                                                       :component-id (:id component)
                                                       :shapes all-parents})
+        ;; Conj reg before the other undo changes, so undo recalculates the
+        ;; parents after removing the shapes.
+        changes' (update changes' :undo-changes conj (make-change
+                                                      component-container
+                                                      {:type :reg-objects
+                                                       :shapes all-parents}))
         changes' (reduce mod-obj-change changes' updated-shapes)
         changes' (reduce del-obj-change changes' new-shapes)]
 
@@ -1487,6 +1723,12 @@
 
         changes' (-> (reduce add-redo-change changes ids)
                      (update :redo-changes conj (make-change
+                                                 container
+                                                 {:type :reg-objects
+                                                  :shapes (vec parents)}))
+                     ;; Conj reg before the additions, so undo recalculates
+                     ;; the parents after restoring the shapes.
+                     (update :undo-changes conj (make-change
                                                  container
                                                  {:type :reg-objects
                                                   :shapes (vec parents)})))
@@ -1615,7 +1857,8 @@
 
 (defn- update-tokens
   "Token synchronization algorithm. Copy the applied tokens that have changed
-   in the origin shape to the dest shape (applying or removing as necessary).
+   in the origin shape to the dest shape (applying or removing as necessary),
+   with the values the origin shape was set to.
 
    Only the given token attributes are synced."
   [changes container dest-shape orig-shape token-attrs]
@@ -1630,26 +1873,52 @@
                                      (dissoc dest-tokens' token-attr)
                                      (assoc dest-tokens' token-attr orig-token)))))
                              dest-tokens
-                             token-attrs)]
-    (if (= dest-tokens dest-tokens')
+                             token-attrs)
+
+        ;; The values travel with the tokens: the copy gets the origin's
+        values       (when (or (cttv/assigned? orig-shape) (cttv/assigned? dest-shape))
+                       (into {}
+                             (keep (fn [token-attr]
+                                     (when (contains? dest-tokens' token-attr)
+                                       (let [value (get-in orig-shape [:token-values token-attr])]
+                                         (when (not= value (get-in dest-shape [:token-values token-attr]))
+                                           [token-attr value])))))
+                             token-attrs))
+        old-values   (into {}
+                           (map (fn [attr] [attr (get-in dest-shape [:token-values attr])]))
+                           (keys values))
+
+        redo-ops     (cond-> []
+                       (not= dest-tokens dest-tokens')
+                       (conj {:type :set
+                              :attr :applied-tokens
+                              :val dest-tokens'
+                              :ignore-touched true})
+                       (seq values)
+                       (conj {:type :set-token-values
+                              :values values}))
+        undo-ops     (cond-> []
+                       (not= dest-tokens dest-tokens')
+                       (conj {:type :set
+                              :attr :applied-tokens
+                              :val dest-tokens
+                              :ignore-touched true})
+                       (seq values)
+                       (conj {:type :set-token-values
+                              :values old-values}))]
+    (if (empty? redo-ops)
       changes
       (-> changes
           (update :redo-changes conj (make-change
                                       container
                                       {:type :mod-obj
                                        :id (:id dest-shape)
-                                       :operations [{:type :set
-                                                     :attr :applied-tokens
-                                                     :val dest-tokens'
-                                                     :ignore-touched true}]}))
+                                       :operations redo-ops}))
           (update :undo-changes conj (make-change
                                       container
                                       {:type :mod-obj
                                        :id (:id dest-shape)
-                                       :operations [{:type :set
-                                                     :attr :applied-tokens
-                                                     :val dest-tokens
-                                                     :ignore-touched true}]}))
+                                       :operations undo-ops}))
           (pcb/apply-changes-local)))))
 
 (defn- generate-update-tokens
@@ -1689,15 +1958,19 @@
                                     container
                                     {:type :reg-objects
                                      :shapes all-parents}))
-        (update :undo-changes conj (make-change
-                                    container
-                                    {:type :mod-obj
-                                     :id (:id dest-shape)
-                                     :operations (vec uoperations)}))
-        (update :undo-changes concat [(make-change
-                                       container
-                                       {:type :reg-objects
-                                        :shapes all-parents})])
+        ;; Conj reg before mod, so undo restores the shape and then its
+        ;; parents. Do not append with concat: it nests one lazy seq per
+        ;; shape and overflows the stack on big syncs.
+        (update :undo-changes conj
+                (make-change
+                 container
+                 {:type :reg-objects
+                  :shapes all-parents})
+                (make-change
+                 container
+                 {:type :mod-obj
+                  :id (:id dest-shape)
+                  :operations (vec uoperations)}))
         (pcb/apply-changes-local))))
 
 
@@ -1770,6 +2043,20 @@
     [(conj roperations roperation)
      (conj uoperations uoperation)]))
 
+(defn- reset-stale-position-data
+  "`roperations` and `uoperations`, plus a reset of the text's
+  :position-data when they change its geometry but not its
+  position-data. That happens when the copy overrides its content, which
+  holds the position-data. The reset makes the renderer measure it again
+  at the new place."
+  [roperations uoperations dest-shape]
+  (if (and (cfh/text-shape? dest-shape)
+           (some? (:position-data dest-shape))
+           (some #(= :geometry-group (ctk/resolve-sync-group :text (:attr %))) roperations)
+           (not-any? #(= :position-data (:attr %)) roperations))
+    (add-update-attr-operations :position-data dest-shape roperations uoperations nil)
+    [roperations uoperations]))
+
 (defn- check-detached-main
   [changes dest-shape origin-shape]
   ;; Only for direct updates (from main to copy). Check if the main shape
@@ -1825,25 +2112,49 @@
         ;; the dest root before syncing.
         ;; In case of subinstances, the comparison is always done with the
         ;; near component, because this is that we are syncing with.
-        origin-shape (reposition-shape origin-shape origin-root dest-root)
-        touched      (get dest-shape :touched #{})]
+        origin-shape (ctk/reposition-shape origin-shape origin-root dest-root)
+        touched      (get dest-shape :touched #{})
 
-    (loop [attrs updatable-attrs
+        ;; :type and :bool-type sync with different groups. The copy keeps
+        ;; its own :type when that group is touched, so :bool-type must
+        ;; follow the type the copy ends with, not the main: a bool always
+        ;; keeps one, any other type has none. Neither does :content come
+        ;; from a main of another type: a group keeps the stale path of the
+        ;; bool it was, at the main's position.
+        type-group  (ctk/resolve-sync-group (:type origin-shape) :type)
+        synced-type  (if (and omit-touched? (touched type-group))
+                       (:type dest-shape)
+                       (:type origin-shape))
+
+        ;; :grow-type syncs in this same pass, so the grow type the copy
+        ;; ends with decides which size axes are its own.
+        grow-group   (ctk/resolve-sync-group (:type origin-shape) :grow-type)
+        synced-grow  (if (touched grow-group)
+                       (:grow-type dest-shape)
+                       (:grow-type origin-shape))
+
+        origin-shape (cond-> origin-shape
+                       omit-touched?
+                       (with-own-text-size (assoc dest-shape :grow-type synced-grow)))]
+
+    (loop [attrs ctk/updatable-attrs
            roperations []
            uoperations '()]
 
       (let [attr (first attrs)]
 
         (if (nil? attr)
-          (cond-> changes
-            (seq roperations)
-            (add-update-attr-changes dest-shape container roperations uoperations)
-            :always
-            (check-detached-main dest-shape origin-shape)
-            :always
-            (check-swapped-main dest-shape origin-shape)
-            :always
-            (generate-update-tokens container dest-shape origin-shape touched omit-touched? nil))
+          (let [[roperations uoperations]
+                (reset-stale-position-data roperations uoperations dest-shape)]
+            (cond-> changes
+              (seq roperations)
+              (add-update-attr-changes dest-shape container roperations uoperations)
+              :always
+              (check-detached-main dest-shape origin-shape)
+              :always
+              (check-swapped-main dest-shape origin-shape)
+              :always
+              (generate-update-tokens container dest-shape origin-shape touched omit-touched? nil)))
 
           (let [sync-group
                 (or (ctk/resolve-sync-group (:type origin-shape) attr)
@@ -1857,7 +2168,7 @@
                 reset-pos-data?
                 (and (cfh/text-shape? origin-shape)
                      (= attr :position-data)
-                     (not= (:position-data origin-shape) (:position-data dest-shape))
+                     (not (ctk/attr-equal? :position-data origin-shape dest-shape))
                      (touched :geometry-group))
 
                 ;; On texts, when we want to omit the touched attrs, both text (the actual letters)
@@ -1871,7 +2182,7 @@
                      (touched sync-group))
 
                 skip-operations?
-                (or (= (get origin-shape attr) (get dest-shape attr))
+                (or (ctk/attr-equal? attr origin-shape dest-shape)
                     (and (touched sync-group)
                          omit-touched?
                          ;; When it is a text-partial-change, we should generate operations
@@ -1894,6 +2205,24 @@
 
                     :else
                     (get origin-shape attr)))
+
+                [skip-operations? attr-val]
+                (cond
+                  (and (= attr :content)
+                       (not= synced-type (:type origin-shape)))
+                  [true nil]
+
+                  (not= attr :bool-type)
+                  [skip-operations? attr-val]
+
+                  (not= synced-type :bool)
+                  [false nil]
+
+                  (nil? attr-val)
+                  [true nil]
+
+                  :else
+                  [skip-operations? attr-val])
 
                 ;; If the final attr-value is the actual value, skip
                 skip-operations?
@@ -2188,12 +2517,15 @@
   [changes current-shape previous-shape current-root prev-root origin-ref-shape container]
   (let [;; We need to sync only the position relative to the origin of the component.
         ;; (see update-attrs for a full explanation)
-        previous-shape (reposition-shape previous-shape prev-root current-root)
+        previous-shape (-> previous-shape
+                           (resize-with-parent (get (:objects container) (:parent-id previous-shape))
+                                               (get (pcb/get-objects changes) (:parent-id current-shape)))
+                           (ctk/reposition-shape prev-root current-root))
         touched        (get previous-shape :touched #{})
         text-auto?     (and (cfh/text-shape? current-shape)
                             (contains? #{:auto-height :auto-width} (:grow-type current-shape)))]
 
-    (loop [attrs       updatable-attrs
+    (loop [attrs       ctk/updatable-attrs
            roperations []
            uoperations '()]
       (if-let [attr (first attrs)]
@@ -2375,6 +2707,15 @@
                 (assoc attr (get origin attr)))))
           dest))))
 
+(defn- get-flex-child-main
+  "The near-main child that owns this copy child's flex-item attrs.
+  Non-swapped copies match by shape-ref; swapped copies match by swap slot
+  (the original occupant of the parent layout slot)."
+  [main-container main-component child-copy]
+  (or (ctf/get-ref-shape main-container main-component child-copy)
+      (some->> (ctk/get-swap-slot child-copy)
+               (ctf/get-component-shape main-container main-component))))
+
 (defn- update-flex-child-copy-attrs
   "Synchronizes the attributes inside the flex-child items (main->copy)"
   [changes shape-main shape-copy main-container main-component copy-container omit-touched?]
@@ -2400,9 +2741,9 @@
             (pcb/update-shapes
              (:shapes shape-copy)
              (fn [child-copy]
-               (let [child-main (ctf/get-ref-shape main-container main-component child-copy)]
-                 (-> child-copy
-                     (propagate-attrs child-main ctk/swap-keep-attrs omit-touched?))))
+               (if-let [child-main (get-flex-child-main main-container main-component child-copy)]
+                 (propagate-attrs child-copy child-main flex-child-attrs omit-touched?)
+                 child-copy))
              {:ignore-touched true}))]
     (pcb/concat-changes changes new-changes)))
 
@@ -2432,7 +2773,7 @@
              (fn [child-main]
                (let [child-copy (ctf/get-shape-in-copy copy-container child-main shape-copy)]
                  (-> child-main
-                     (propagate-attrs child-copy ctk/swap-keep-attrs omit-touched?))))
+                     (propagate-attrs child-copy flex-child-attrs omit-touched?))))
              {:ignore-touched true}))]
     (pcb/concat-changes changes new-changes)))
 
@@ -2509,51 +2850,6 @@
              {:ignore-touched true}))]
     (pcb/concat-changes changes new-changes)))
 
-(defn- reposition-shape
-  "Expresses the shape (belonging to the origin-root instance) in the frame of the
-  dest-root instance, making the geometry of both instances directly comparable —
-  and copyable.
-
-  If the dest root's geometry is NOT overridden (touched), the instance follows
-  the origin's transformation verbatim (including rotation and flips), so a
-  translation by the roots' (untransformed) position delta suffices — position is
-  free per-instance placement.
-
-  If the dest root's geometry IS overridden (e.g. the user rotated the copy as a
-  whole), the instance keeps its own placement transform, so the origin shape is
-  additionally transformed by the roots' relative transformation (rotation /
-  flips) around the dest root center — geometric changes then land expressed in
-  the dest instance's own frame instead of wiping its placement."
-  [shape origin-root dest-root]
-  (let [shape-pos        (fn [shape]
-                           (gpt/point (dm/get-in shape [:selrect :x])
-                                      (dm/get-in shape [:selrect :y])))
-
-        origin-root-pos  (shape-pos origin-root)
-        dest-root-pos    (shape-pos dest-root)
-        delta            (gpt/subtract dest-root-pos origin-root-pos)
-
-        shape            (gsh/move shape delta)]
-    (if-not (ctk/touched-group? dest-root :geometry-group)
-      shape
-      (let [origin-transform (d/nilv (:transform origin-root) (gmt/matrix))
-            dest-transform   (d/nilv (:transform dest-root) (gmt/matrix))
-            rel-transform    (gmt/multiply dest-transform (gmt/inverse origin-transform))]
-        (if ^boolean (gmt/unit? rel-transform)
-          shape
-          ;; The roots differ in rotation/flips: rotate the whole (already moved)
-          ;; shape around the dest root center by the roots' relative transform.
-          ;; The :rotation attribute delta is fed through the :modifiers path so
-          ;; apply-transform keeps it consistent with the resulting matrix.
-          (let [center       (grc/rect->center (:selrect dest-root))
-                rel-rotation (mod (- (d/nilv (:rotation dest-root) 0)
-                                     (d/nilv (:rotation origin-root) 0))
-                                  360)]
-            (-> shape
-                (assoc-in [:modifiers :rotation] rel-rotation)
-                (gsh/apply-transform (gmt/transform-in center rel-transform))
-                (dissoc :modifiers))))))))
-
 (defn- make-change
   [container change]
   (if (cfh/page? container)
@@ -2568,10 +2864,20 @@
 
         [path name] (cpn/split-group-name name)
 
+        ;; The name of the main instance root must match the path+name of the
+        ;; component. The component name is normalized here (via split-group-name),
+        ;; so the root shape name must be normalized too. Otherwise creating a
+        ;; component from a shape with an unnormalized name (e.g. "Group/Subgroup")
+        ;; would leave a main instance failing :invalid-main-instance-name.
+        normalized-name (cpn/merge-path-item path name)
+
         [root-shape updated-shapes]
-        (ctn/convert-shape-in-component root objects file-id)
+        (ctn/convert-shape-in-component (assoc root :name normalized-name) objects file-id)
 
         changes     (-> changes
+                        (cond-> (not= normalized-name (:name root))
+                          (pcb/update-shapes [(:id root)] #(assoc % :name normalized-name)
+                                             {:ignore-touched true}))
                         (pcb/add-component (:id root-shape)
                                            path
                                            name
@@ -2580,7 +2886,8 @@
                                            page-id
                                            nil
                                            variant-id
-                                           props))]
+                                           props
+                                           {:apply-changes-local-library? true}))]
     [root-shape changes]))
 
 (defn generate-add-component
@@ -2692,6 +2999,14 @@
         parent       (get objects (:parent-id shape))
         inside-comp? (ctn/in-any-component? objects parent)
 
+        ;; if the shape isn't inside a main component, it shouldn't have a swap slot
+        swap-slot    (when inside-comp?
+                       (ctf/find-swap-slot shape
+                                           page
+                                           {:id (:id file)
+                                            :data file}
+                                           libraries))
+
         [new-shape changes]
         ;; When we make a swap of an item, there can be copies which swap-slot points to that item
         ;; so we want to assign the item id to the new instanciated copy, to mantain that reference
@@ -2706,21 +3021,25 @@
                                         (:parent-id shape)
                                         (:frame-id shape)
                                         {(:id shape) (:id shape)} ;; keep the id of the original shape
-                                        {:force-frame? true})
+                                        {:force-frame? true
+                                         :swap-slot swap-slot})
 
-        new-shape (cond-> new-shape
-                    ;; if the shape isn't inside a main component, it shouldn't have a swap slot
-                    (and (nil? (ctk/get-swap-slot new-shape))
-                         inside-comp?)
-                    (ctk/set-swap-slot (ctf/find-swap-slot shape
-                                                           page
-                                                           {:id (:id file)
-                                                            :data file}
-                                                           libraries)))]
+        ;; The attributes of `keep-props-values` get their value restored in the
+        ;; new shape. Keep too the touched groups they belong to, so the override
+        ;; stays marked as such (otherwise a later sync would overwrite it).
+        kept-touched-groups
+        (->> (keys keep-props-values)
+             (keep #(ctk/resolve-sync-group (:type new-shape) %))
+             (filter #(contains? (:touched shape) %))
+             (into #{}))
+
+        new-shape (update new-shape :touched (fnil into #{}) kept-touched-groups)]
 
     [new-shape (-> changes
                    ;; Restore the properties
-                   (pcb/update-shapes [(:id new-shape)] #(d/patch-object % keep-props-values))
+                   (pcb/update-shapes [(:id new-shape)]
+                                      #(d/patch-object % keep-props-values)
+                                      {:ignore-touched true})  ;; Touched attribute has already been set above
 
                    ;; We need to set the same index as the original shape
                    (pcb/change-parent (:parent-id shape) [new-shape] index {:allow-altering-copies true
@@ -2734,11 +3053,13 @@
   [changes objects shape file page libraries id-new-component
    index target-cell keep-props-values ignore-swapped?]
   (let [;; When we keep the touched properties, we can't delete the
-        ;; swapped children (we will keep them too)
+        ;; swapped children (we will keep them too). That includes the
+        ;; children swapped in an outer main, above the main of the shape
         ignore-swapped-fn
         (if ignore-swapped?
-          #(-> (get objects %)
-               (ctk/get-swap-slot))
+          (let [outer-swaps (ctf/get-outer-swaps (ctn/make-container page :page) libraries shape)]
+            #(or (some? (ctk/get-swap-slot (get objects %)))
+                 (contains? outer-swaps %)))
           (constantly false))
 
         ;; In the cases where the swapped shape was the first element of the masked group it would make the group to loose the
@@ -2778,12 +3099,71 @@
          (maybe-sync sync-typographies? done? #(generate-sync-file % file-id :typographies asset-id library-id libraries current-file-id early-return?))))))
 
 
+(def ^:private max-main-propagation-depth
+  "Maximum number of nested mains the propagation of a main edit climbs through."
+  8)
+
+(defn- changed-component-ids
+  "Ids of the components whose main `changes` modify, checked against the
+  file `data` as it was before the changes."
+  [data changes]
+  (into #{} (mapcat (partial cfc/components-changed data)) changes))
+
+(defn generate-main-propagation
+  "When `changes` modify a component main (a swap, a move, a group or a new
+  board inside it), adds to `changes` the sync of the copies of that main,
+  and of the copies of the mains that contain them, so the edit and its
+  copies are saved as one valid change set. `libraries` holds the current
+  file, without the changes applied, under `file-id`. Return `changes`
+  untouched when they modify no main."
+  [changes file-id libraries]
+  (let [file (get libraries file-id)
+        redo (:redo-changes changes)
+        ids  (changed-component-ids (:data file) redo)]
+    (if (empty? ids)
+      changes
+      (loop [changes changes
+             data    (cfc/process-changes (:data file) redo false)
+             ids     ids
+             depth   0]
+        (cond
+          (empty? ids)
+          changes
+
+          (>= depth max-main-propagation-depth)
+          (do (log/wrn :hint "main propagation reached the nesting limit"
+                       :file-id file-id
+                       :component-ids (map str ids))
+              changes)
+
+          :else
+          (let [[changes data ids]
+                (reduce (fn [[changes data next-ids] component-id]
+                          (let [libraries (assoc libraries file-id (assoc file :data data))
+                                sync      (generate-sync-file-changes (pcb/empty-changes nil)
+                                                                      nil
+                                                                      :components
+                                                                      file-id
+                                                                      component-id
+                                                                      file-id
+                                                                      libraries
+                                                                      file-id)
+                                sync-redo (:redo-changes sync)]
+                            (if (seq sync-redo)
+                              [(pcb/concat-changes changes sync)
+                               (cfc/process-changes data sync-redo false)
+                               (into next-ids (changed-component-ids data sync-redo))]
+                              [changes data next-ids])))
+                        [changes data #{}]
+                        ids)]
+            (recur changes data ids (inc depth))))))))
+
 (defn generate-sync-head
   [changes file-full libraries container id reset?]
   (let [shape-inst (ctn/get-shape container id)
         objects    (:objects container)
         parent     (get objects (:parent-id shape-inst))
-        head       (ctn/get-component-shape container parent)
+        head       (ctn/get-component-shape objects parent)
         changes
         (-> changes
             (pcb/with-container container)
@@ -2802,6 +3182,10 @@
             (pcb/with-objects objects)
             (generate-sync-shape-direct file-full libraries container id true))]
 
+    ;; If the shape has been swapped, the reset also have to undo the swap. As the
+    ;; shape has been reset and it's not touched now, by the sync above, if we
+    ;; do another reset of the parent, the shape will be reset as it is in the
+    ;; near main component.
     (cond-> changes
       (some? swap-slot)
       (generate-sync-head file-full libraries container id true))))
@@ -2813,17 +3197,18 @@
         has-flow?        (partial ctp/get-frame-flow flows)]
 
     (reduce (fn [changes frame-id]
-              (let [name     (cfh/generate-unique-name "Flow" @unames :immediate-suffix? true)
-                    frame-id (get ids-map frame-id)
-                    flow-id  (uuid/next)
-                    new-flow {:id flow-id
-                              :name name
-                              :starting-frame frame-id}]
+              (if-let [new-frame-id (get ids-map frame-id)]
+                (let [name     (cfh/generate-unique-name "Flow" @unames :immediate-suffix? true)
+                      flow-id  (uuid/next)
+                      new-flow {:id flow-id
+                                :name name
+                                :starting-frame new-frame-id}]
 
-                (vswap! unames conj name)
-                (-> changes
-                    (pcb/with-page page)
-                    (pcb/set-flow flow-id new-flow))))
+                  (vswap! unames conj name)
+                  (-> changes
+                      (pcb/with-page page)
+                      (pcb/set-flow flow-id new-flow)))
+                changes))
 
             changes
             (->> shapes
@@ -2895,7 +3280,14 @@
        (clvp/generate-update-property-value new-component-id (-> component :variant-properties count dec) value)
 
        :always
-       (pcb/change-parent (:id parent) [shape] 0))]))
+       (pcb/change-parent (:id parent) [shape] 0)
+
+       ;; generate-make-shapes-variant does not validate, so validate the
+       ;; container once the shape is inside it
+       into-new-variant?
+       (pcb/validate-shapes page-id
+                            [(:id parent)]
+                            (str "duplicate-variant: " (:id component) " into " (:id parent))))]))
 
 
 (defn generate-duplicate-component-change
@@ -2970,12 +3362,12 @@
     changes))
 
 (defn generate-duplicate-shape-change
-  ([changes objects page unames update-unames! ids ids-map obj delta level-delta libraries library-data file-id]
-   (generate-duplicate-shape-change changes objects page unames update-unames! ids ids-map obj delta level-delta libraries library-data file-id (:frame-id obj) (:parent-id obj) false false true nil))
-  ([changes objects page unames update-unames! ids ids-map obj delta level-delta libraries library-data file-id variant-props]
-   (generate-duplicate-shape-change changes objects page unames update-unames! ids ids-map obj delta level-delta libraries library-data file-id (:frame-id obj) (:parent-id obj) false false true variant-props))
+  ([changes objects page ids ids-map obj delta level-delta libraries library-data file-id]
+   (generate-duplicate-shape-change changes objects page ids ids-map obj delta level-delta libraries library-data file-id (:frame-id obj) (:parent-id obj) false false true nil))
+  ([changes objects page ids ids-map obj delta level-delta libraries library-data file-id variant-props]
+   (generate-duplicate-shape-change changes objects page ids ids-map obj delta level-delta libraries library-data file-id (:frame-id obj) (:parent-id obj) false false true variant-props))
 
-  ([changes objects page unames update-unames! ids ids-map obj delta level-delta libraries library-data file-id frame-id parent-id duplicating-component? child? remove-swap-slot? variant-props]
+  ([changes objects page ids ids-map obj delta level-delta libraries library-data file-id frame-id parent-id duplicating-component? child? remove-swap-slot? variant-props]
    (cond
      (nil? obj)
      changes
@@ -3000,6 +3392,7 @@
            is-component-main?     (ctk/main-instance? obj)
            subinstance-head?      (ctk/subinstance-head? obj)
            instance-root?         (ctk/instance-root? obj)
+           parent-not-in-copy     (not (ctk/in-component-copy? parent))
 
            into-component?        (and duplicating-component?
                                        (ctn/in-any-component? objects parent))
@@ -3008,6 +3401,8 @@
                                     level-delta
                                     (ctn/get-nesting-level-delta objects obj parent))
            new-shape-ref          (ctf/advance-shape-ref nil page libraries obj level-delta {:include-deleted? true})
+
+
 
            regenerate-component
            (fn [changes shape]
@@ -3023,7 +3418,8 @@
 
                (cond-> (and (not instance-root?)
                             subinstance-head?
-                            remove-swap-slot?)
+                            remove-swap-slot?
+                            parent-not-in-copy)
                  (ctk/remove-swap-slot))
 
                (dissoc :shapes
@@ -3052,7 +3448,8 @@
                (cond-> (ctsl/grid-layout? obj)
                  (ctsl/remap-grid-cells ids-map))
 
-               (cond-> (ctk/is-variant-container? parent)
+               (cond-> (and (ctk/is-variant-container? parent)
+                            (ctk/main-instance? obj))
                  (assoc :variant-id parent-id))
 
                (cond-> (and (ctk/is-variant? obj) (not (ctk/is-variant-container? parent)))
@@ -3074,6 +3471,25 @@
                      (and is-component-root? is-component-main?)
                      (regenerate-component new-obj))
 
+           ;; Unknown-component paste into a variant set: align props/names
+           ;; after regenerate. Reload the shape so we use the new component-id.
+           ;; Prefit the component name/path to the container so
+           ;; create-new-properties-from-variant does not treat the component
+           ;; full name as a former set name and inflate properties (add-name?).
+           changes (cond-> changes
+                     (and is-component-root?
+                          is-component-main?
+                          (ctk/is-variant-container? parent))
+                     (as-> $
+                           (let [shape         (get (pcb/get-objects $) (:id new-obj))
+                                 [cpath cname] (cpn/split-group-name (:name parent))
+                                 changes       (pcb/update-component
+                                                $
+                                                (:component-id shape)
+                                                #(assoc % :name cname :path cpath)
+                                                {:apply-changes-local-library? true})]
+                             (clvp/generate-make-shapes-variant changes [shape] parent))))
+
            ;; This is needed for the recursive call to find the new object as parent
            page' (ctst/add-shape (:id new-obj)
                                  new-obj
@@ -3087,8 +3503,6 @@
                  (generate-duplicate-shape-change changes
                                                   (:objects page')
                                                   page
-                                                  unames
-                                                  update-unames!
                                                   ids
                                                   ids-map
                                                   child
@@ -3115,14 +3529,11 @@
   move to the desired position, and recalculate parents and frames as needed."
   [changes all-objects page ids delta libraries library-data file-id & {:keys [variant-props alt-duplication?]}]
   (let [shapes         (map (d/getf all-objects) ids)
-        unames         (volatile! (cfh/get-used-names (:objects page)))
-        update-unames! (fn [new-name] (vswap! unames conj new-name))
         all-ids        (reduce #(into %1 (cons %2 (cfh/get-children-ids all-objects %2))) (d/ordered-set) ids)
 
         ;; We need ids-map for remapping the grid layout. But when duplicating the guides
         ;; we calculate a new one because the components will have created new shapes.
         ids-map        (into {} (map #(vector % (uuid/next))) all-ids)
-
 
         ;; If there is an alt-duplication we change to root
         ;; For variants so the copy is made as a child of root
@@ -3135,7 +3546,6 @@
                          (assoc :parent-id uuid/zero :frame-id uuid/zero)))
                      shapes)
 
-
         changes (-> changes
                     (pcb/with-page page)
                     (pcb/with-objects all-objects)
@@ -3146,8 +3556,6 @@
              (reduce #(generate-duplicate-shape-change %1
                                                        all-objects
                                                        page
-                                                       unames
-                                                       update-unames!
                                                        ids
                                                        ids-map
                                                        %2
@@ -3165,7 +3573,22 @@
               (comp
                (filter #(= :add-obj (:type %)))
                (map #(vector (:old-id %) (-> % :obj :id))))
-              (:redo-changes changes))]
+              (:redo-changes changes))
+
+        ;; Look for the instance roots from the new shapes, where they have
+        ;; been pasted. A copy pasted inside another component is a nested
+        ;; copy, so the root of the enclosing instance is validated instead
+        ;; of the copy alone
+        ids-to-validate
+        (ctn/get-all-instance-roots (pcb/get-objects changes)
+                                    (keep ids-map ids))
+
+        changes (if (seq ids-to-validate)
+                  (pcb/validate-shapes changes
+                                       (:id page)
+                                       ids-to-validate
+                                       (cond-> (str "generate-duplicate-changes: " ids)))
+                  changes)]
 
     (-> changes
         (generate-duplicate-flows shapes page ids-map)

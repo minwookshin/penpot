@@ -60,6 +60,19 @@
   ([a b c d e f]
    (pos->Matrix a b c d e f)))
 
+(defn coerce
+  "Returns `v` as a Matrix. Matrices pass through; a plain map with
+  numeric `:a` to `:f` (the form legacy and JSON-decoded data keep) is
+  turned into one. Anything else is returned unchanged."
+  [v]
+  (if (and (map? v) (not (matrix? v)))
+    (let [{:keys [a b c d e f]} v]
+      (if (and (number? a) (number? b) (number? c)
+               (number? d) (number? e) (number? f))
+        (matrix a b c d e f)
+        v))
+    v))
+
 (def ^:private schema:matrix-attrs
   [:map {:title "MatrixAttrs"}
    [:a ::sm/safe-double]
@@ -104,10 +117,19 @@
             (dm/get-prop o :f))
     o))
 
+(defn- vector->matrix
+  [o]
+  (when (and (vector? o)
+             (= 6 (count o))
+             (every? mth/finite? o))
+    (let [matrix (apply matrix o)]
+      (when (valid-matrix? matrix)
+        matrix))))
+
 (defn- matrix->json
   [o]
-  (if (matrix? o)
-    (into {} o)
+  (if-let [matrix (if (matrix? o) o (vector->matrix o))]
+    (into {} matrix)
     o))
 
 (defn- decode-matrix
@@ -118,6 +140,12 @@
       (str->matrix o)
       o)))
 
+(defn- decode-json-matrix
+  [o]
+  (if (vector? o)
+    (or (vector->matrix o) o)
+    (decode-matrix o)))
+
 (def schema:matrix
   (sm/register!
    {:type ::matrix
@@ -127,7 +155,7 @@
      :description "Matrix instance"
      :error/message "expected a valid matrix instance"
      :gen/gen (matrix-generator)
-     :decode/json decode-matrix
+     :decode/json decode-json-matrix
      :decode/string decode-matrix
      :encode/json matrix->json
      :encode/string matrix->str

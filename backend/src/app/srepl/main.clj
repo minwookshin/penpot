@@ -25,7 +25,9 @@
    [app.db.sql :as-alias sql]
    [app.features.fdata :as fdata]
    [app.features.file-snapshots :as fsnap]
+   [app.health :as health]
    [app.http.session :as session]
+   [app.jobs :as jobs]
    [app.loggers.audit :as audit]
    [app.msgbus :as mbus]
    [app.rpc.commands.auth :as auth]
@@ -39,7 +41,6 @@
    [app.system :as sys]
    [app.util.blob :as blob]
    [app.util.pointer-map :as pmap]
-   [app.worker :as wrk]
    [clojure.datafy :refer [datafy]]
    [clojure.java.io :as io]
    [clojure.pprint :refer [print-table]]
@@ -56,44 +57,69 @@
 ;; TASKS
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(defn print-tasks
+(defn print-jobs
   []
-  (let [tasks (:app.worker/registry sys/system)]
-    (pp/pprint (keys tasks) :level 200)))
+  (let [jobs (:app.jobs/defs sys/system)]
+    (pp/pprint (into (sorted-set) (keys jobs)))))
 
-(defn run-task!
+(defn run-job
+  "Execute the job handler in-process (no job row)."
   ([tname]
-   (run-task! tname {}))
+   (run-job tname {}))
   ([tname params]
-   (wrk/invoke! (-> sys/system
-                    (assoc ::wrk/task tname)
-                    (assoc ::wrk/params params)))))
+   (jobs/invoke (-> sys/system
+                    (assoc ::jobs/name tname)
+                    (assoc ::jobs/params params)))))
 
-(defn schedule-task!
+(defn submit-job
+  "Submit a durable job to the queue."
   ([name]
-   (schedule-task! name {}))
+   (submit-job name {}))
   ([name params]
-   (wrk/submit! (-> sys/system
-                    (assoc ::wrk/task name)
-                    (assoc ::wrk/params params)))))
+   (jobs/submit sys/system
+                {::jobs/name name
+                 ::jobs/params params})))
 
-(defn send-test-email!
+(defn send-test-email
   [destination]
   (assert (string? destination) "destination should be provided")
-  (-> sys/system
-      (assoc ::wrk/task :sendmail)
-      (assoc ::wrk/params {:body "test email"
-                           :subject "test email"
-                           :to [destination]})
-      (wrk/invoke!)))
+  (jobs/submit sys/system
+               {::jobs/name :sendmail
+                ::jobs/params {:body "test email"
+                               :subject "test email"
+                               :to [destination]}}))
 
-(defn resend-email-verification-email!
+(defn resend-email-verification-email
   [email]
   (db/tx-run! sys/system
               (fn [{:keys [::db/conn] :as cfg}]
                 (let [email   (profile/clean-email email)
                       profile (profile/get-profile-by-email conn email)]
                   (#'auth/send-email-verification! cfg profile)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; INSTANCE AVAILABILITY
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defn set-offline
+  "Take this instance out of the load balancer.
+
+  The `/readyz` endpoint starts answering 503, so the load balancer
+  removes the instance from rotation. Requests already in flight are
+  still served; wait for the load balancer to notice and for the traffic
+  to drop before restarting the process.
+
+  A restarted process comes back online on its own."
+  []
+  (health/set-offline))
+
+(defn set-online
+  "Put this instance back into the load balancer rotation.
+
+  Only needed to undo a `set-offline` without a restart; a restarted
+  process starts online."
+  []
+  (health/set-online))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; PROFILES MANAGEMENT
@@ -125,7 +151,7 @@
                                          {:columns [:id :email]})]
                (when-not (:is-blocked profile)
                  (db/update! conn :profile {:is-blocked true} {:id (:id profile)})
-                 (db/delete! conn :http-session {:profile-id (:id profile)})
+                 (session/invalidate-all system (:id profile))
                  :blocked))))))
 
 (defn reset-password!
@@ -143,6 +169,149 @@
                (-> (db/exec-one! conn ["update profile set password=? where email=?" password email])
                    (db/get-update-count)
                    (pos?)))))))
+
+(defn update-profile-email!
+  "Support helper: change a profile's email address.
+
+  Looks up the profile by its current email. Rejects with
+  `:email-already-exists` when the new address is already used by
+  another non-deleted profile. Does not clear bounce/complaint
+  reports; call `clear-email-complaint-reports!` for that."
+  [& {:keys [email new-email]}]
+  (assert (string? email) "expected email")
+  (assert (string? new-email) "expected new-email")
+
+  (let [email     (profile/clean-email email)
+        new-email (profile/clean-email new-email)]
+    (db/tx-run! sys/system
+                (fn [{:keys [::db/conn] :as system}]
+                  (let [profile (profile/get-profile-by-email conn email)]
+                    (when-not profile
+                      (ex/raise :type :not-found
+                                :code :profile-not-found
+                                :hint "profile not found for email"
+                                :email email))
+
+                    (if (= email new-email)
+                      :unchanged
+                      (do
+                        (when (profile/get-profile-by-email conn new-email)
+                          (ex/raise :type :validation
+                                    :code :email-already-exists))
+
+                        (db/update! conn :profile
+                                    {:email new-email}
+                                    {:id (:id profile)}
+                                    {::db/return-keys false})
+
+                        (audit/insert system
+                                      {:name "update-profile-email"
+                                       :type "action"
+                                       :props {:id (:id profile)
+                                               :email email
+                                               :new-email new-email}
+                                       :context {:triggered-by "srepl"
+                                                 :cause "explicit call to update-profile-email!"}})
+                        :updated)))))))
+
+(defn clear-email-complaint-reports!
+  "Support helper: delete bounce and complaint reports for an email
+  from `global_complaint_report` and, when a profile owns that email,
+  from `profile_complaint_report`. Also unmutes that profile so mail
+  can be sent again after a false-positive bounce or complaint."
+  [email]
+  (assert (string? email) "expected email")
+
+  (let [email (profile/clean-email email)]
+    (db/tx-run! sys/system
+                (fn [{:keys [::db/conn] :as system}]
+                  (let [profile (db/get* conn :profile {:email email})
+                        global-deleted
+                        (-> (db/delete! conn :global-complaint-report {:email email})
+                            (db/get-update-count))
+                        profile-deleted
+                        (if profile
+                          (-> (db/delete! conn :profile-complaint-report
+                                          {:profile-id (:id profile)})
+                              (db/get-update-count))
+                          0)]
+                    (when profile
+                      (db/update! conn :profile
+                                  {:is-muted false}
+                                  {:id (:id profile)}
+                                  {::db/return-keys false}))
+
+                    (when (or profile (pos? global-deleted))
+                      (audit/insert system
+                                    {:name "clear-email-complaint-reports"
+                                     :type "action"
+                                     :props (cond-> {:email email
+                                                     :global-deleted global-deleted
+                                                     :profile-deleted profile-deleted}
+                                              profile (assoc :id (:id profile)))
+                                     :context {:triggered-by "srepl"
+                                               :cause "explicit call to clear-email-complaint-reports!"}})
+                      :cleared))))))
+
+(defn parse-emails
+  "Parse the emails into a seq of cleaned emails. Accepts a single
+  email, a comma separated list of emails or a coll of emails.
+  Blank entries are skipped."
+  [emails]
+  (->> (cond
+         (string? emails)
+         (str/split emails #",")
+
+         (sequential? emails)
+         emails
+
+         :else
+         (throw (ex-info "expected email or comma separated list of emails"
+                         {:emails emails})))
+       (map str/trim)
+       (remove str/empty?)))
+
+(defn- delete-profile-by-email*
+  [system email deleted-at cause]
+  (when-let [profile (some-> (db/get* system :profile
+                                      {:email (str/lower email)}
+                                      {::db/remove-deleted false})
+                             (profile/decode-row))]
+    (audit/insert system
+                  {:name "delete-profile"
+                   :type "action"
+                   :profile-id (:id profile)
+                   :tracked-at deleted-at
+                   :props (audit/profile->props profile)
+                   :context {:triggered-by "srepl"
+                             :cause cause}})
+
+    (jobs/invoke (-> system
+                     (assoc ::jobs/name :delete-object)
+                     (assoc ::jobs/params {:object :profile
+                                           :deleted-at deleted-at
+                                           :id (:id profile)})))
+    (:id profile)))
+
+(defn delete-profiles-by-email!
+  "Mark profiles for deletion by email. Accepts a single email or a
+  comma separated list of emails (or a coll of emails).
+
+  The deletion is immediate: the deleted-at is backdated with the
+  configured deletion-delay so the profiles and their owned teams are
+  purged on the next gc pass."
+  [emails]
+  (let [emails     (parse-emails emails)
+        deleted-at (ct/minus (ct/now) (cf/get-deletion-delay))
+        cause      "explicit call to delete-profiles-by-email!"]
+    (db/tx-run! sys/system
+                (fn [system]
+                  (reduce (fn [acc email]
+                            (if-let [id (delete-profile-by-email* system email deleted-at cause)]
+                              (update acc :deleted conj id)
+                              (update acc :not-found conj email)))
+                          {:total (count emails) :deleted [] :not-found []}
+                          emails)))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; FEATURES
@@ -380,7 +549,8 @@
                 (fn [system]
                   (let [file (bfc/get-file system file-id)
                         libs (bfc/get-resolved-file-libraries system file)]
-                    (cfv/validate-file file libs))))))
+                    (fdata/with-pointers system
+                      (cfv/validate-file file libs)))))))
 
 (defn validate-file-schema
   "Validate structure, referencial integrity and semantic coherence of
@@ -391,7 +561,8 @@
                 (fn [system]
                   (try
                     (let [file (bfc/get-file system file-id)]
-                      (cfv/validate-file-schema! file)
+                      (fdata/with-pointers system
+                        (cfv/validate-file-schema! file))
                       (println "OK"))
                     (catch Exception cause
                       (if-let [explain (-> cause ex-data ::sm/explain)]
@@ -598,20 +769,24 @@
   "Mark a project for deletion"
   [file-id]
   (let [file-id (h/parse-uuid file-id)
-        tnow    (ct/now)]
+        tnow    (ct/now)
+        ;; The event carries its team, so a consumer can key on it
+        ;; without joining production tables.
+        team-id (first (audit/get-team-ids sys/system {:file-ids [file-id]}))]
 
     (audit/insert sys/system
                   {:name "delete-file"
                    :type "action"
-                   :props {:id file-id}
+                   :props (cond-> {:id file-id}
+                            (some? team-id) (assoc :team-id team-id))
                    :context {:triggered-by "srepl"
                              :cause "explicit call to delete-file!"}
                    :tracked-at tnow})
-    (wrk/invoke! (-> sys/system
-                     (assoc ::wrk/task :delete-object)
-                     (assoc ::wrk/params {:object :file
-                                          :deleted-at tnow
-                                          :id file-id})))
+    (jobs/invoke (-> sys/system
+                     (assoc ::jobs/name :delete-object)
+                     (assoc ::jobs/params {:object :file
+                                           :deleted-at tnow
+                                           :id file-id})))
     :deleted))
 
 (defn restore-file!
@@ -623,13 +798,17 @@
                   (when-let [file (db/get* system :file
                                            {:id file-id}
                                            {::db/remove-deleted false
-                                            ::sql/columns [:id :name]})]
-                    (audit/insert system
-                                  {:name "restore-file"
-                                   :type "action"
-                                   :props file
-                                   :context {:triggered-by "srepl"
-                                             :cause "explicit call to restore-file!"}})
+                                            ::sql/columns [:id :name :project-id]})]
+                    (let [team-id (first (audit/get-team-ids
+                                          system
+                                          {:project-ids [(:project-id file)]}))]
+                      (audit/insert system
+                                    {:name "restore-file"
+                                     :type "action"
+                                     :props (cond-> file
+                                              (some? team-id) (assoc :team-id team-id))
+                                     :context {:triggered-by "srepl"
+                                               :cause "explicit call to restore-file!"}}))
 
                     (#'files/restore-files conn [file-id]))
                   :restored))))
@@ -648,11 +827,11 @@
                              :cause "explicit call to delete-project!"}
                    :tracked-at tnow})
 
-    (wrk/invoke! (-> sys/system
-                     (assoc ::wrk/task :delete-object)
-                     (assoc ::wrk/params {:object :project
-                                          :deleted-at tnow
-                                          :id project-id})))
+    (jobs/invoke (-> sys/system
+                     (assoc ::jobs/name :delete-object)
+                     (assoc ::jobs/params {:object :project
+                                           :deleted-at tnow
+                                           :id project-id})))
     :deleted))
 
 (defn- restore-project*
@@ -697,15 +876,24 @@
                    :type "action"
                    :props {:id team-id}
                    :context {:triggered-by "srepl"
-                             :cause "explicit call to delete-profile!"}
+                             :cause "explicit call to delete-team!"}
                    :tracked-at tnow})
 
-    (wrk/invoke! (-> sys/system
-                     (assoc ::wrk/task :delete-object)
-                     (assoc ::wrk/params {:object :team
-                                          :deleted-at tnow
-                                          :id team-id})))
+    (jobs/invoke (-> sys/system
+                     (assoc ::jobs/name :delete-object)
+                     (assoc ::jobs/params {:object :team
+                                           :deleted-at tnow
+                                           :id team-id})))
     :deleted))
+
+(def ^:private sql:restore-font-file-objects
+  "UPDATE storage_object
+      SET deleted_at = null
+    WHERE deleted_at IS NOT NULL
+      AND id IN (SELECT unnest(array[woff1_file_id, woff2_file_id, otf_file_id, ttf_file_id])
+                   FROM team_font_variant
+                  WHERE team_id = ?::uuid
+                    AND deleted_at IS NULL)")
 
 (defn- restore-team*
   [{:keys [::db/conn] :as cfg} team-id]
@@ -716,6 +904,11 @@
   (db/update! conn :team-font-variant
               {:deleted-at nil}
               {:team-id team-id})
+
+  ;; Same as in `restore-files`: the font objects of the variants we just
+  ;; brought back must stop being marked for deletion, or the storage GC will
+  ;; skip them forever (those foreign keys are `NO ACTION`).
+  (db/exec-one! conn [sql:restore-font-file-objects team-id])
 
   (doseq [{:keys [id]} (db/query conn :project
                                  {:team-id team-id}
@@ -737,7 +930,7 @@
                     (audit/insert system
                                   {:name "restore-team"
                                    :type "action"
-                                   :props team
+                                   :props (assoc team :team-id (:id team))
                                    :context {:triggered-by "srepl"
                                              :cause "explicit call to restore-team!"}})
 
@@ -752,19 +945,23 @@
     (audit/insert sys/system
                   {:name "delete-profile"
                    :type "action"
+                   :props {:id profile-id}
                    :context {:triggered-by "srepl"
                              :cause "explicit call to delete-profile!"}
                    :tracked-at tnow})
 
-    (wrk/invoke! (-> sys/system
-                     (assoc ::wrk/task :delete-object)
-                     (assoc ::wrk/params {:object :profile
-                                          :deleted-at tnow
-                                          :id profile-id})))
+    (jobs/invoke (-> sys/system
+                     (assoc ::jobs/name :delete-object)
+                     (assoc ::jobs/params {:object :profile
+                                           :deleted-at tnow
+                                           :id profile-id})))
     :deleted))
 
 (defn restore-profile!
-  "Mark a team and all related objects as not deleted"
+  "Mark a profile and the teams its deletion cascade soft-deleted as not
+  deleted. Answers `:already-active` without touching anything when the
+  profile is not deleted: running the cascade over live teams would revive
+  font variants and files deleted on their own."
   [profile-id]
   (let [profile-id (h/parse-uuid profile-id)]
     (db/tx-run! sys/system
@@ -773,110 +970,127 @@
                                                       {:id profile-id}
                                                       {::db/remove-deleted false})
                                              (profile/decode-row))]
-                    (audit/insert system
-                                  {:name "restore-profile"
-                                   :type "action"
-                                   :props (audit/profile->props profile)
-                                   :context {:triggered-by "srepl"
-                                             :cause "explicit call to restore-profile!"}})
+                    (if (nil? (:deleted-at profile))
+                      :already-active
+                      (do
+                        (db/update! system :profile
+                                    {:deleted-at nil}
+                                    {:id profile-id}
+                                    {::db/return-keys false})
 
-                    (db/update! system :profile
-                                {:deleted-at nil}
-                                {:id profile-id}
-                                {::db/return-keys false})
+                        ;; Owned teams are still soft-deleted here, so resolve
+                        ;; them through the membership table, and only the ones
+                        ;; the cascade stamped with the profile's own instant: a
+                        ;; team the owner deleted earlier stays deleted.
+                        (let [team-ids (mapv :id (profile/get-owned-teams system (:id profile)
+                                                                          :deleted-at (:deleted-at profile)))]
+                          (doseq [id team-ids]
+                            (restore-team* system id))
 
-                    (doseq [{:keys [id]} (profile/get-owned-teams system profile-id)]
-                      (restore-team* system id))
+                          ;; The event carries the restored teams explicitly,
+                          ;; so a consumer never joins production tables.
+                          (audit/insert system
+                                        {:name "restore-profile"
+                                         :type "action"
+                                         :props (assoc (audit/profile->props profile)
+                                                       :team-ids team-ids)
+                                         :context {:triggered-by "srepl"
+                                                   :cause "explicit call to restore-profile!"}}))
 
-                    :restored)))))
+                        :restored)))))))
 
 (defn delete-profiles-in-bulk!
   [system path]
-  (letfn [(process-data! [system deleted-at emails]
-            (loop [emails  emails
-                   deleted 0
-                   total   0]
-              (if-let [email (first emails)]
-                (if-let [profile (some-> (db/get* system :profile
-                                                  {:email (str/lower email)}
-                                                  {::db/remove-deleted false})
-                                         (profile/decode-row))]
-                  (do
-                    (audit/insert system
-                                  {:name "delete-profile"
-                                   :type "action"
-                                   :profile-id (:id profile)
-                                   :tracked-at deleted-at
-                                   :props (audit/profile->props profile)
-                                   :context {:triggered-by "srepl"
-                                             :cause "explicit call to delete-profiles-in-bulk!"}})
-                    (wrk/invoke! (-> system
-                                     (assoc ::wrk/task :delete-object)
-                                     (assoc ::wrk/params {:object :profile
-                                                          :deleted-at deleted-at
-                                                          :id (:id profile)})))
-                    (recur (rest emails)
-                           (inc deleted)
-                           (inc total)))
-                  (recur (rest emails)
-                         deleted
-                         (inc total)))
-                {:deleted deleted :total total})))]
+  (let [path       (fs/path path)
+        deleted-at (ct/minus (ct/now) (cf/get-deletion-delay))
+        cause      "explicit call to delete-profiles-in-bulk!"]
 
-    (let [path       (fs/path path)
-          deleted-at (ct/minus (ct/now) (cf/get-deletion-delay))]
+    (when-not (fs/exists? path)
+      (throw (ex-info "path does not exists" {:path path})))
 
-      (when-not (fs/exists? path)
-        (throw (ex-info "path does not exists" {:path path})))
-
-      (db/tx-run! system
-                  (fn [system]
-                    (with-open [reader (io/reader path)]
-                      (process-data! system deleted-at (line-seq reader))))))))
+    (db/tx-run! system
+                (fn [system]
+                  (with-open [reader (io/reader path)]
+                    (loop [emails  (line-seq reader)
+                           deleted 0
+                           total   0]
+                      (if-let [email (first emails)]
+                        (if (delete-profile-by-email* system email deleted-at cause)
+                          (recur (rest emails) (inc deleted) (inc total))
+                          (recur (rest emails) deleted (inc total)))
+                        {:deleted deleted :total total})))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; CASCADE FIXING
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+(defn- submit-deleted-cascade
+  "Replay the deletion cascade of every soft-deleted row of `table`, by
+  submitting one `:delete-object` job per row.
+
+  Reads the rows with a server-side cursor (`db/plan`) instead of materialising
+  the whole table, and enqueues the job instead of running it inline, so it
+  can be used against production in bounded batches. The job is idempotent (it
+  only marks the children with the row's own date), `label` is the row id and
+  `dedupe` skips the row when its job is still not started.
+
+  Options: `:limit` (max rows read), `:ids` (restrict the run to these row ids)
+  and `:dry-run?` (count without enqueueing). `table` and `object` are internal
+  constants, never operator input.
+
+  Returns `{:found n :submitted m}`. `m` counts the rows whose job was
+  really enqueued: a row whose `dedupe` key still holds a not-started job
+  is counted in `n` but not in `m`.
+
+  Note: the submissions are given the outer `system` (with the pool) on
+  purpose; handing them the read-only transaction cfg would write on it."
+  [system {:keys [table object limit ids dry-run?]}]
+  (let [clauses (cond-> ["deleted_at is not null"]
+                  (seq ids) (conj "id = any(?)"))
+        sql     (str "select id, deleted_at from " table
+                     " where " (str/join " and " clauses)
+                     (when limit (str " limit " (long limit))))]
+
+    (db/tx-run! (assoc system ::db/read-only true)
+                (fn [{:keys [::db/conn]}]
+                  (let [query (cond-> [sql]
+                                (seq ids) (conj (db/create-array conn "uuid" ids)))
+                        [found submitted]
+                        (reduce (fn [[found submitted] {:keys [id deleted-at]}]
+                                  (if (and (not dry-run?)
+                                           (jobs/submit system
+                                                        {::jobs/name :delete-object
+                                                         ::jobs/params {:object object
+                                                                        :deleted-at deleted-at
+                                                                        :id id}
+                                                         ::jobs/label (str id)
+                                                         ::jobs/dedupe true}))
+                                    [(inc found) (inc submitted)]
+                                    [(inc found) submitted]))
+                                [0 0]
+                                (db/plan conn query))]
+                    {:found found
+                     :submitted submitted})))))
+
 (defn process-deleted-profiles-cascade
-  []
-  (->> (db/exec! sys/system ["select id, deleted_at from profile where deleted_at is not null"])
-       (run! (fn [{:keys [id deleted-at]}]
-               (wrk/invoke! (-> sys/system
-                                (assoc ::wrk/task :delete-object)
-                                (assoc ::wrk/params {:object :profile
-                                                     :deleted-at deleted-at
-                                                     :id id})))))))
+  "Replay the deletion cascade of every soft-deleted profile."
+  [& {:as opts}]
+  (submit-deleted-cascade sys/system (merge {:table "profile" :object :profile} opts)))
 
 (defn process-deleted-teams-cascade
-  []
-  (->> (db/exec! sys/system ["select id, deleted_at from team where deleted_at is not null"])
-       (run! (fn [{:keys [id deleted-at]}]
-               (wrk/invoke! (-> sys/system
-                                (assoc ::wrk/task :delete-object)
-                                (assoc ::wrk/params {:object :team
-                                                     :deleted-at deleted-at
-                                                     :id id})))))))
+  "Replay the deletion cascade of every soft-deleted team."
+  [& {:as opts}]
+  (submit-deleted-cascade sys/system (merge {:table "team" :object :team} opts)))
 
 (defn process-deleted-projects-cascade
-  []
-  (->> (db/exec! sys/system ["select id, deleted_at from project where deleted_at is not null"])
-       (run! (fn [{:keys [id deleted-at]}]
-               (wrk/invoke! (-> sys/system
-                                (assoc ::wrk/task :delete-object)
-                                (assoc ::wrk/params {:object :project
-                                                     :deleted-at deleted-at
-                                                     :id id})))))))
+  "Replay the deletion cascade of every soft-deleted project."
+  [& {:as opts}]
+  (submit-deleted-cascade sys/system (merge {:table "project" :object :project} opts)))
 
 (defn process-deleted-files-cascade
-  []
-  (->> (db/exec! sys/system ["select id, deleted_at from file where deleted_at is not null"])
-       (run! (fn [{:keys [id deleted-at]}]
-               (wrk/invoke! (-> sys/system
-                                (assoc ::wrk/task :delete-object)
-                                (assoc ::wrk/params {:object :file
-                                                     :deleted-at deleted-at
-                                                     :id id})))))))
+  "Replay the deletion cascade of every soft-deleted file."
+  [& {:as opts}]
+  (submit-deleted-cascade sys/system (merge {:table "file" :object :file} opts)))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; SSO
@@ -939,4 +1153,4 @@
                       (let [params (-> rel
                                        (assoc :id (uuid/next))
                                        (assoc :team-id (:id team)))]
-                        (teams/add-profile-to-team! cfg params {::db/return-keys false}))))))))
+                        (teams/add-profile-to-team! cfg params))))))))

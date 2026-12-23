@@ -13,7 +13,6 @@
     [app.common.types.color :as clr]
     [app.common.types.fills :as types.fills]
     [clojure.set :as set]
-    [clojure.walk :as walk]
     [cuerdas.core :as str]))
 
 ;; -- Attrs
@@ -43,6 +42,9 @@
 (def text-direction-attrs
   [:text-direction])
 
+(def text-list-attrs
+  [:list-style-type])
+
 (def text-spacing-attrs
   [:line-height
    :letter-spacing])
@@ -56,6 +58,40 @@
 (def text-transform-attrs
   [:text-transform])
 
+(def font-size-min 3)
+(def font-size-max 1000)
+(def spacing-min -200)
+(def spacing-max 200)
+(def text-transform-values
+  #{"uppercase" "capitalize" "lowercase" "none" "unset"})
+
+(def ^:private numeric-text-re
+  #"^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
+
+(defn- valid-numeric-text-in-range?
+  [value min-value max-value]
+  (and (string? value)
+       (re-matches numeric-text-re value)
+       (let [value (d/parse-double value)]
+         (and (some? value)
+              (<= min-value value max-value)))))
+
+(defn valid-font-size?
+  [value]
+  (valid-numeric-text-in-range? value font-size-min font-size-max))
+
+(defn valid-line-height?
+  [value]
+  (valid-numeric-text-in-range? value spacing-min spacing-max))
+
+(defn valid-letter-spacing?
+  [value]
+  (valid-numeric-text-in-range? value spacing-min spacing-max))
+
+(defn valid-text-transform?
+  [value]
+  (contains? text-transform-values value))
+
 (def text-fills
   [:fills])
 
@@ -68,7 +104,8 @@
 (def paragraph-attrs
   (d/concat-vec
    text-align-attrs
-   text-direction-attrs))
+   text-direction-attrs
+   text-list-attrs))
 
 (def text-node-attrs
   (d/concat-vec
@@ -103,6 +140,15 @@
 (def default-paragraph-attrs
   {:text-align "left"
    :text-direction "ltr"})
+
+(def default-list-attrs
+  "Older paragraphs have no list attrs; read them as no list."
+  {:list-style-type "none"})
+
+(defn list-paragraph?
+  "True when a paragraph (or its merged style map) is a list item."
+  [node]
+  (= "disc" (:list-style-type node)))
 
 (def default-text-attrs
   {:typography-ref-file nil
@@ -151,6 +197,25 @@
       (select-keys typography-fields)
       (assoc :name "Source Sans Pro Regular")))
 
+(defn migrate-node
+  "Move the colors of a text `node` in the old format into its `:fills`,
+  giving the default text fills to a node without color."
+  [node]
+  (let [color-attrs (not-empty (select-keys node types.fills/fill-attrs))]
+    (cond-> node
+      (nil? (:fills node))
+      (assoc :fills (types.fills/create))
+
+      ;; Migrate old colors and remove the old fromat
+      color-attrs
+      (-> (dissoc :fill-color :fill-opacity :fill-color-ref-id :fill-color-ref-file :fill-color-gradient)
+          (update :fills types.fills/update conj color-attrs))
+
+      ;; We don't have the fills attribute. It's an old text without color
+      ;; so need to be black
+      (and (nil? (:fills node)) (empty? color-attrs))
+      (assoc :fills (get-default-text-fills)))))
+
 (defn node-seq
   ([root] (node-seq identity root))
   ([match? root]
@@ -190,15 +255,28 @@
       ^boolean (is-root-node? node)))
 
 (defn transform-nodes
+  "Apply `transform` to the nodes under `root` that match `pred`, children
+  before their parent. Nodes are only searched through `:children`."
   ([transform root]
    (transform-nodes identity transform root))
   ([pred transform root]
-   (walk/postwalk
-    (fn [item]
-      (if (and (is-node? item) (pred item))
-        (transform item)
-        item))
-    root)))
+   (letfn [(walk-items [items]
+             (cond
+               (vector? items) (mapv walk-item items)
+               (list? items)   (apply list (map walk-item items))
+               (seq? items)    (doall (map walk-item items))
+               :else           items))
+
+           (walk-item [item]
+             (if (sequential? item)
+               (walk-items item)
+               (let [item (if (and (map? item) (some? (:children item)))
+                            (update item :children walk-items)
+                            item)]
+                 (if (and (is-node? item) (pred item))
+                   (transform item)
+                   item))))]
+     (walk-item root))))
 
 (defn update-text-content
   [shape pred-fn update-fn attrs]

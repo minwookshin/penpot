@@ -184,6 +184,16 @@
                         :new-position new-position
                         :new-frame-id new-frame-id))))))]
 
+    ;; A drag in progress when the workspace turns read-only (saves fail)
+    ;; is dropped, so the guide goes back and its release changes nothing
+    (mf/with-effect [read-only?]
+      (when read-only?
+        (mf/set-ref-val! dragging-ref false)
+        (mf/set-ref-val! start-ref nil)
+        (mf/set-ref-val! start-pos-ref nil)
+        (when (some? (:new-position @state))
+          (swap! state assoc :new-position nil))))
+
     {:on-pointer-enter on-pointer-enter
      :on-pointer-leave on-pointer-leave
      :on-pointer-down on-pointer-down
@@ -847,8 +857,9 @@
                                             :position new-position
                                             :frame-id new-frame-id)))))
               (when-let [viewport @uwvv/viewport-ref]
-                (when (.-pointerId event)
-                  (.releasePointerCapture viewport (.-pointerId event))))
+                (let [pointer-id (.-pointerId event)]
+                  (when (and pointer-id (.hasPointerCapture viewport pointer-id))
+                    (.releasePointerCapture viewport pointer-id))))
               ;; A click without movement (no drag): leave the hover state
               ;; alone so a follow-up double-click can transition straight
               ;; from :hover to :edit without flickering through nil.
@@ -955,7 +966,7 @@
                     {:keys [id axis position frame-id]} guide]
                 (when guide
                   (when-let [viewport @uwvv/viewport-ref]
-                    (.setPointerCapture viewport (.-pointerId event)))
+                    (dom/set-pointer-capture viewport (.-pointerId event)))
                   (dom/stop-propagation event)
                   (emit-hover-axis axis)
                   (emit-hover-guide-id id)

@@ -33,15 +33,19 @@
    [app.main.ui.components.link-button :as lb]
    [app.main.ui.components.search-bar :refer [search-bar*]]
    [app.main.ui.components.title-bar :refer [title-bar*]]
+   [app.main.ui.components.truncated-text :refer [truncated-text*]]
    [app.main.ui.context :as ctx]
    [app.main.ui.ds.buttons.button :refer [button*]]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
    [app.main.ui.ds.foundations.assets.icon :as i :refer [icon*]]
    [app.main.ui.ds.foundations.typography.text :refer [text*]]
+   [app.main.ui.ds.layout.modal :refer [modal-header* modal-content* modal-footer*]]
    [app.main.ui.ds.layout.tab-switcher :refer [tab-switcher*]]
    [app.main.ui.ds.product.empty-state :refer [empty-state*]]
+   [app.main.ui.ds.tooltip.tooltip :refer [tooltip*]]
    [app.main.ui.hooks :as h]
    [app.main.ui.icons :as deprecated-icon]
+   [app.main.ui.modal :refer [dialog*]]
    [app.main.ui.workspace.tokens.import-from-library]
    [app.util.color :as uc]
    [app.util.dom :as dom]
@@ -58,7 +62,7 @@
         graphics     0
         typographies (count (:typographies data))
         components   (count (->> (ctkl/components-seq data)
-                                 (remove #(cfv/is-secondary-variant? % data))))
+                                 (remove #(cfv/is-secondary-variant? data %))))
         tokens-lib   (cfo/get-tokens-lib data)
         tokens       (if (some? tokens-lib) (count (ctob/get-all-tokens tokens-lib)) 0)
         token-sets   (if (some? tokens-lib) (count (ctob/get-sets tokens-lib)) 0)
@@ -106,6 +110,135 @@
      :tokens tokens
      :token-sets token-sets
      :token-themes token-themes}))
+
+(defn sort-linked-libraries
+  "Given the linked libraries of a file, each with a `:connected-to`
+  collection of the ids of the files that use it, return the libraries
+  ordered as a tree: each library is followed by the libraries nested
+  under it, marked with `:nested?` and `:parent-name`.
+
+  Direct libraries (`:is-indirect` false) and libraries not used by
+  any other linked library are roots. Every library is returned
+  exactly once, at any depth and even when the dependencies form a
+  cycle."
+  [libraries]
+  (let [by-id        (d/index-by :id libraries)
+        sort-by-name (partial sort-by (comp str/lower :name))
+
+        parents
+        (d/update-vals by-id
+                       (fn [{:keys [id connected-to]}]
+                         (into #{}
+                               (filter #(and (not= % id)
+                                             (contains? by-id %)))
+                               connected-to)))
+
+        root?
+        (fn [{:keys [id is-indirect]}]
+          (or (false? is-indirect)
+              (empty? (get parents id))))
+
+        children
+        (fn [parent-id]
+          (->> libraries
+               (remove root?)
+               (filter #(contains? (get parents (:id %)) parent-id))
+               (sort-by-name)))
+
+        visit
+        (fn visit [[result visited :as acc] library parent]
+          (if (contains? visited (:id library))
+            acc
+            (reduce #(visit %1 %2 library)
+                    [(conj result (assoc library
+                                         :nested? (some? parent)
+                                         :parent-name (:name parent)))
+                     (conj visited (:id library))]
+                    (children (:id library)))))]
+
+    ;; The second pass picks up libraries only reachable through a
+    ;; cycle, which have no root to hang from.
+    (as-> [[] #{}] $
+      (reduce #(visit %1 %2 nil) $ (sort-by-name (filter root? libraries)))
+      (reduce #(visit %1 %2 nil) $ (sort-by-name libraries))
+      (first $))))
+
+(defn- linked-users
+  [{:keys [connected-to]} libraries-by-id]
+  (into [] (keep libraries-by-id) connected-to))
+
+(defn- removable-users
+  "The linked libraries to disconnect to release `library`: those that use
+  it, directly or through other libraries, and that either are linked to
+  the file directly or are used by no linked library. A directly linked
+  library stays until it is disconnected, even when another one uses it.
+  Empty when the libraries only use each other in a cycle."
+  [library libraries-by-id]
+  (loop [pending   (linked-users library libraries-by-id)
+         seen      #{(:id library)}
+         removable []]
+    (if-let [user (first pending)]
+      (if (contains? seen (:id user))
+        (recur (rest pending) seen removable)
+        (let [users (linked-users user libraries-by-id)]
+          (recur (into (rest pending) users)
+                 (conj seen (:id user))
+                 (cond-> removable
+                   (or (empty? users) (false? (:is-indirect user)))
+                   (conj user)))))
+      removable)))
+
+(defn library-disconnect-hint
+  "Why a linked library cannot be disconnected from this file, or nil when
+  it can. A library that another linked library uses stays connected as
+  long as that one does. Returns `{:reason :inherited}` for a nested
+  library, with the name of its parent, and `{:reason :used-by}` for a
+  direct one, with the name of the first library by name that uses it.
+
+  Both carry `:removable`, the names of the libraries to disconnect to
+  release this one, sorted by name. The parent can be nested itself, a
+  library can have several parents, and a parent can be linked directly
+  as well. In a cycle nothing is removable, and `:removable` holds the
+  name given in `:library-name`. `libraries-by-id` indexes the linked
+  libraries by id."
+  [{:keys [nested? parent-name] :as library} libraries-by-id]
+  (let [users (linked-users library libraries-by-id)]
+    (when (seq users)
+      (let [library-name (if nested?
+                           parent-name
+                           (->> users (sort-by (comp str/lower :name)) first :name))
+            removable    (->> (removable-users library libraries-by-id)
+                              (map :name)
+                              (sort-by str/lower)
+                              (vec))]
+        {:reason (if nested? :inherited :used-by)
+         :library-name library-name
+         :removable (if (seq removable) removable [library-name])}))))
+
+(defn disconnect-hint-segments
+  "Splits a translated disconnect hint template, which holds two `%s`
+  (the library that keeps this one, then the libraries to disconnect),
+  into `[:text s]` and `[:name s]` segments in reading order, so the UI
+  can highlight the library names. Each of `removable` is its own name
+  segment, separated by `[:text \", \"]`."
+  [template library-name removable]
+  (let [[before between after] (vec (.split ^string template "%s"))
+        names (into []
+                    (comp (map (fn [n] [:name n]))
+                          (interpose [:text ", "]))
+                    removable)]
+    (-> [[:text before] [:name library-name] [:text between]]
+        (into names)
+        (conj [:text after]))))
+
+(mf/defc disconnect-hint-text*
+  {::mf/private true}
+  [{:keys [template library-name removable]}]
+  [:*
+   (for [[idx [kind text]] (map-indexed vector (disconnect-hint-segments template library-name removable))]
+     (if (= kind :name)
+       [:span {:key idx :class (stl/css :library-name-highlight)} text]
+       [:span {:key idx} text]))])
 
 (defn- describe-library
   [components-count graphics-count colors-count typography-count]
@@ -437,14 +570,15 @@
            (tr "common.publish")])]
 
        (for [{:keys [id name data connected-to connected-to-names] :as library} linked-libraries]
-         (let [disabled?   (some #(contains? linked-libraries-ids %) connected-to)
-               has-tokens? (and (has-tokens? library)
-                                (contains? cf/flags :token-import-from-library))]
+         (let [disabled?          (some #(contains? linked-libraries-ids %) connected-to)
+               can-import-tokens? (and (has-tokens? library)
+                                       (cfo/editable-tokens? local-library)
+                                       (contains? cf/flags :token-import-from-library))]
            [:div {:class (stl/css :section-list-item-legacy)
                   :key (dm/str id)
                   :data-testid "library-item"}
             [:div {:class (stl/css :item-content)}
-             [:div {:class (stl/css :item-name)} name]
+             [:> truncated-text* {:as "div" :class (stl/css :item-name) :text name}]
              [:ul {:class (stl/css :item-contents-legacy)}
               (let [summary (get-library-summary data)]
                 [:*
@@ -456,7 +590,7 @@
                     [:span ")"]])])]]
 
             [:div {:class (stl/css :library-actions)}
-             (when ^boolean has-tokens?
+             (when ^boolean can-import-tokens?
                [:> icon-button*
                 {:type "button"
                  :aria-label (tr "workspace.tokens.import-tokens")
@@ -489,7 +623,7 @@
                   :key (dm/str id)
                   :data-testid "library-item"}
             [:div {:class (stl/css :item-content)}
-             [:div {:class (stl/css :item-name)} name]
+             [:> truncated-text* {:as "div" :class (stl/css :item-name) :text name}]
              [:ul {:class (stl/css :item-contents-legacy)}
               (let [summary (-> (:library-summary library)
                                 (adapt-backend-summary))]
@@ -606,7 +740,7 @@
                   :key (dm/str id)
                   :data-testid "library-item"}
             [:div {:class (stl/css :item-content)}
-             [:div {:class (stl/css :item-name)} name]
+             [:> truncated-text* {:as "div" :class (stl/css :item-name) :text name}]
              [:ul {:class (stl/css :item-contents)}
               (let [summary (-> (:library-summary library)
                                 (adapt-backend-summary))]
@@ -666,11 +800,6 @@
         dependencies   (mf/with-memo [shared-libraries]
                          (into {} (map (juxt :id :library-file-ids) (vals shared-libraries))))
 
-        library-names  (mf/with-memo [shared-libraries]
-                         (into {} (map (fn [{:keys [id name]}]
-                                         [id name])
-                                       (vals shared-libraries))))
-
         find-connected-to
         (mf/use-fn
          (mf/deps dependencies)
@@ -679,40 +808,14 @@
                 (keep (fn [[k v]] (when (contains? v library-id) k))))))
 
         linked-libraries
-        (mf/with-memo [linked-libraries find-connected-to library-names]
-          (let [libs
-                (->> (vals linked-libraries)
-                     (map #(assoc % :connected-to (find-connected-to (:id %)))))
+        (mf/with-memo [linked-libraries find-connected-to]
+          (->> (vals linked-libraries)
+               (map #(assoc % :connected-to (find-connected-to (:id %))))
+               (sort-linked-libraries)))
 
-                linked-ids
-                (into #{} (map :id) libs)
-
-                sort-by-name
-                (partial sort-by (comp str/lower :name))
-
-                parent-id
-                (fn [{:keys [connected-to]}]
-                  (first (filter linked-ids connected-to)))
-
-                nested-by-parent
-                (->> libs
-                     (filter parent-id)
-                     (map #(assoc %
-                                  :nested? true
-                                  :parent-name (library-names (parent-id %))))
-                     (group-by parent-id)
-                     (d/mapm (fn [_ v] (sort-by-name v))))]
-
-            (->> libs
-                 (remove parent-id)
-                 (map #(assoc % :nested? false))
-                 (sort-by-name)
-                 (mapcat (fn [{:keys [id] :as library}]
-                           (cons library (get nested-by-parent id [])))))))
-
-        linked-libraries-ids
+        libraries-by-id
         (mf/with-memo [linked-libraries]
-          (into #{} d/xf:map-id linked-libraries))
+          (d/index-by :id linked-libraries))
 
         unlink-library
         (mf/use-fn
@@ -798,14 +901,19 @@
 
     [:div {:class (stl/css :lib-section)}
      [:> title-bar* {:collapsable false
-                     :title       "ASSETS IN THIS FILE"
+                     :title       (tr "workspace.libraries.assets-in-this-file")
                      :class       (stl/css :title-spacing-lib)}]
      [:div {:class (stl/css :section-list)}
       [:div {:class (stl/css :section-list-publish)}
        [:div {:class (stl/css :item-content)}
         [:div {:class (stl/css :item-title)} (tr "workspace.libraries.file-library")]
         [:ul {:class (stl/css :item-contents)}
-         [:> library-description* {:summary summary}]]]
+         (if empty-library?
+           [:> text* {:class (stl/css :empty-library-text)
+                      :as "span"
+                      :typography "body-small"}
+            (tr "workspace.libraries.empty.no-assets")]
+           [:> library-description* {:summary summary}])]]
        (when (and (contains? cf/flags :token-lib-sync)
                   (cfo/effective-tokens-source? local-library (:id local-library))
                   (cfo/has-own-tokens? local-library))
@@ -838,16 +946,19 @@
                        :class       (stl/css :title-spacing-lib)
                        :title-class (stl/css :connected-libraries-title)}]
        (if (seq linked-libraries)
-         (for [{:keys [id name data connected-to nested? parent-name] :as library} linked-libraries]
-           (let [disabled?   (some #(contains? linked-libraries-ids %) connected-to)
-                 has-tokens? (and (has-tokens? library)
-                                  (contains? cf/flags :token-import-from-library))]
+         (for [{:keys [id name data nested? parent-name] :as library} linked-libraries]
+           (let [hint               (library-disconnect-hint library libraries-by-id)
+                 hint-library       (:library-name hint)
+                 hint-removable     (str/join ", " (:removable hint))
+                 can-import-tokens? (and (has-tokens? library)
+                                         (cfo/editable-tokens? local-library)
+                                         (contains? cf/flags :token-import-from-library))]
              [:div {:class (stl/css-case :section-list-item true
                                          :section-list-item-nested nested?)
                     :key (dm/str id)
                     :data-testid "library-item"}
               [:div {:class (stl/css :item-content)}
-               [:div {:class (stl/css :item-name)} name]
+               [:> truncated-text* {:as "div" :class (stl/css :item-name) :text name}]
                [:ul {:class (stl/css :item-contents)}
                 (let [summary (get-library-summary data)]
                   [:> library-description* {:summary summary :hint-name parent-name}])]]
@@ -867,7 +978,7 @@
                                 :data-library-id (dm/str id)
                                 :on-click set-as-tokens-source}
                     (tr "workspace.libraries.set-as-tokens-source")])
-                 (when ^boolean has-tokens?
+                 (when ^boolean can-import-tokens?
                    [:> icon-button*
                     {:type "button"
                      :aria-label (tr "workspace.tokens.import-tokens")
@@ -876,13 +987,31 @@
                      :variant "secondary"
                      :on-click import-tokens}]))
 
-               [:> icon-button* {:type "button"
-                                 :aria-label (tr "workspace.libraries.unlink-library-btn")
-                                 :icon i/detach
-                                 :data-library-id (dm/str id)
-                                 :variant "secondary"
-                                 :disabled disabled?
-                                 :on-click unlink-library}]]]))
+               (if (some? hint)
+                 [:> tooltip* {:class (stl/css :library-locked)
+                               :tab-index 0
+                               :data-testid "library-locked"
+                               :aria-label (case (:reason hint)
+                                             :inherited (tr "workspace.libraries.connected-through-hint"
+                                                            hint-library hint-removable)
+                                             :used-by (tr "workspace.libraries.used-by"
+                                                          hint-library hint-removable))
+                               :content #(mf/html
+                                          [:> disconnect-hint-text*
+                                           {:template (case (:reason hint)
+                                                        :inherited (tr "workspace.libraries.connected-through-hint")
+                                                        :used-by (tr "workspace.libraries.used-by"))
+                                            :library-name hint-library
+                                            :removable (:removable hint)}])}
+                  [:> icon* {:icon-id (case (:reason hint)
+                                        :inherited i/arrow-up
+                                        :used-by i/info)}]]
+                 [:> icon-button* {:type "button"
+                                   :aria-label (tr "workspace.libraries.unlink-library-btn")
+                                   :icon i/detach
+                                   :data-library-id (dm/str id)
+                                   :variant "secondary"
+                                   :on-click unlink-library}])]]))
          [:div {:class (stl/css :shared-libraries-empty)}
           [:> text* {:class (stl/css :empty-libraries-text)
                      :as "span"
@@ -890,7 +1019,7 @@
            (tr "workspace.libraries.empty.no-connected-libraries")]
           [:button {:class (stl/css :go-to-shared-button)
                     :on-click go-to-shared}
-           "Add a shared library"]])]]]))
+           (tr "workspace.libraries.add-shared-library")]])]]]))
 
 
 (defn- extract-assets
@@ -991,12 +1120,13 @@
             [:div {:class (stl/css :section-list-item)
                    :key (dm/str id)}
              [:div {:class (stl/css :item-content)}
-              [:div {:class (stl/css :item-name)} name]
-              [:ul {:class (stl/css :item-contents)} (describe-library
-                                                      (count components)
-                                                      0
-                                                      (count colors)
-                                                      (count typographies))]]
+              [:> truncated-text* {:as "div" :class (stl/css :item-name) :text name}]
+              [:ul {:class (stl/css :item-contents)}
+               (describe-library
+                (count components)
+                0
+                (count colors)
+                (count typographies))]]
              [:> button* {:class (stl/css :item-update)
                           :disabled updating?
                           :variant "primary"
@@ -1017,9 +1147,8 @@
                                           :class (stl/css :component-svg)
                                           :objects (:objects component)}]
                        [:div {:class (stl/css :name-block)}
-                        [:span {:class (stl/css :item-name)
-                                :title (:name component)}
-                         (:name component)]]])])
+                        [:> truncated-text* {:class (stl/css :item-name)
+                                             :text (:name component)}]]])])
                  (when (:components exceeded)
                    [:div {:class (stl/css :libraries-updates-item)
                           :key (uuid/next)}
@@ -1041,9 +1170,8 @@
                                                      :id (:id color)
                                                      :opacity (:opacity color)}}]
                        [:div {:class (stl/css :name-block)}
-                        [:span {:class (stl/css :item-name)
-                                :title (:name color)}
-                         (:name color)]
+                        [:> truncated-text* {:class (stl/css :item-name)
+                                             :text (:name color)}]
                         (when-not (= (:name color) default-name)
                           [:span.color-value (:color color)])]]]))
                  (when (:colors exceeded)
@@ -1058,14 +1186,14 @@
                    [:div {:class (stl/css :libraries-updates-item)
                           :key (dm/str (:id typography))}
                     [:*
-                     [:div {:style {:font-family (:font-family typography)
+                     [:div {:class (stl/css :typography-sample)
+                            :style {:font-family (:font-family typography)
                                     :font-weight (:font-weight typography)
                                     :font-style (:font-style typography)}}
                       (tr "workspace.assets.typography.sample")]
                      [:div {:class (stl/css :name-block)}
-                      [:span {:class (stl/css :item-name)
-                              :title (:name typography)}
-                       (:name typography)]]]])
+                      [:> truncated-text* {:class (stl/css :item-name)
+                                           :text (:name typography)}]]]])
                  (when (:typographies exceeded)
                    [:div {:class (stl/css :libraries-updates-item)
                           :key (uuid/next)}
@@ -1101,17 +1229,6 @@
         shared-libraries
         (mf/deref refs/shared-files)
 
-        close-dialog-outside
-        (mf/use-fn
-         (fn [event]
-           (when (= (dom/get-target event) (dom/get-current-target event))
-             (modal/hide!))))
-
-        close-dialog
-        (mf/use-fn
-         (fn [_]
-           (modal/hide!)))
-
         token-lib-sync? (contains? cf/flags :token-lib-sync)
 
         selected-tab*
@@ -1126,7 +1243,7 @@
         tabs
         (mf/with-memo [token-lib-sync?]
           (if token-lib-sync?
-            [{:label "This file"
+            [{:label (tr "workspace.libraries.this-file")
               :id "file"}
              {:label (tr "workspace.libraries.libraries")
               :id "libraries"}
@@ -1140,18 +1257,12 @@
     (mf/with-effect []
       (st/emit! (dtm/fetch-shared-files)))
 
-    [:div {:class (stl/css :modal-overlay)
-           :on-click close-dialog-outside
-           :data-testid "libraries-modal"}
-     [:div {:class (stl/css :modal-dialog)}
-      [:> icon-button* {:class (stl/css :close-btn)
-                        :on-click close-dialog
-                        :aria-label (tr "labels.close")
-                        :variant "ghost"
-                        :icon i/close}]
-      [:div {:class (stl/css :modal-title)}
-       (tr "workspace.libraries.libraries")]
+    [:> dialog* {:size "large"
+                 :is-dismissable true
+                 :data-testid "libraries-modal"}
+     [:> modal-header* {:title (tr "workspace.libraries.libraries")}]
 
+     [:> modal-content* {:class (stl/css :libraries-dialog-content)}
       [:> tab-switcher* {:tabs tabs
                          :selected selected-tab
                          :on-change on-change-tab}
@@ -1188,49 +1299,51 @@
            (modal/hide!)
            (st/emit! (du/update-profile-props {:v2-info-shown true}))))]
 
-    [:div {:class (stl/css :modal-overlay)}
-     [:div {:class (stl/css :modal-dialog :modal-v2-info)}
-      [:div {:class (stl/css :modal-v2-title)}
-       "IMPORTANT INFORMATION ABOUT NEW COMPONENTS"]
-      [:div  {:class (stl/css :modal-content)}
-       [:div {:class (stl/css :info-content)}
-        [:div {:class (stl/css :info-block)}
-         [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-1]
-         [:div {:class (stl/css :info-block-title)}
-          "One physical source of truth"]
-         [:div {:class (stl/css :info-block-content)}
-          "Main components are now found at the design space. They act as a single source "
-          "of truth and can be worked on with their copies. This ensures consistency and "
-          "allows better control and synchronization."]]
+    ;; Every exit (its button or Escape) records that the user saw it.
+    [:> dialog* {:size "large"
+                 :hide-close true
+                 :on-close handle-gotit-click
+                 :on-enter handle-gotit-click}
+     [:> modal-header* {:title "IMPORTANT INFORMATION ABOUT NEW COMPONENTS"}]
+     [:> modal-content* {}
+      [:div {:class (stl/css :info-content)}
+       [:div {:class (stl/css :info-block)}
+        [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-1]
+        [:div {:class (stl/css :info-block-title)}
+         "One physical source of truth"]
+        [:div {:class (stl/css :info-block-content)}
+         "Main components are now found at the design space. They act as a single source "
+         "of truth and can be worked on with their copies. This ensures consistency and "
+         "allows better control and synchronization."]]
 
-        [:div {:class (stl/css :info-block)}
-         [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-2]
-         [:div {:class (stl/css :info-block-title)}
-          "Swap components"]
-         [:div {:class (stl/css :info-block-content)}
-          "Now, you can replace one component copy with another within your libraries. "
-          "The swap components functionality streamlines making changes, testing "
-          "variations, or updating elements without extensive manual adjustments."]]
+       [:div {:class (stl/css :info-block)}
+        [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-2]
+        [:div {:class (stl/css :info-block-title)}
+         "Swap components"]
+        [:div {:class (stl/css :info-block-content)}
+         "Now, you can replace one component copy with another within your libraries. "
+         "The swap components functionality streamlines making changes, testing "
+         "variations, or updating elements without extensive manual adjustments."]]
 
-        [:div {:class (stl/css :info-block)}
-         [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-3]
-         [:div {:class (stl/css :info-block-title)}
-          "Graphic assets no longer exist"]
-         [:div {:class (stl/css :info-block-content)}
-          "Graphic assets now disappear, so that all graphic assets become components. "
-          "This way, swapping between them is possible, and we avoid confusion about "
-          "what should go in each typology."]]
+       [:div {:class (stl/css :info-block)}
+        [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-3]
+        [:div {:class (stl/css :info-block-title)}
+         "Graphic assets no longer exist"]
+        [:div {:class (stl/css :info-block-content)}
+         "Graphic assets now disappear, so that all graphic assets become components. "
+         "This way, swapping between them is possible, and we avoid confusion about "
+         "what should go in each typology."]]
 
-        [:div {:class (stl/css :info-block)}
-         [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-4]
-         [:div {:class (stl/css :info-block-title)}
-          "Main components page"]
-         [:div {:class (stl/css :info-block-content)}
-          "You might find that a new page called 'Main components' has appeared in "
-          "your file. On that page, you'll find all the main components that were "
-          "created in your files previously to this new version."]]]
+       [:div {:class (stl/css :info-block)}
+        [:div {:class (stl/css :info-icon)} deprecated-icon/v2-icon-4]
+        [:div {:class (stl/css :info-block-title)}
+         "Main components page"]
+        [:div {:class (stl/css :info-block-content)}
+         "You might find that a new page called 'Main components' has appeared in "
+         "your file. On that page, you'll find all the main components that were "
+         "created in your files previously to this new version."]]]]
 
-       [:div {:class (stl/css :info-bottom)}
-        [:> button* {:class (stl/css :primary-button)
-                     :variant "primary"
-                     :on-click handle-gotit-click} "I GOT IT"]]]]]))
+     [:> modal-footer* {}
+      [:> button* {:variant "primary"
+                   :type "button"
+                   :on-click handle-gotit-click} "I GOT IT"]]]))

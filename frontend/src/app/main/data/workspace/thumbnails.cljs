@@ -151,6 +151,19 @@
               (rx/map (fn [_] (clear-thumbnail-batch)))
               (rx/take-until stopper-s)))))))
 
+(defn clear-stale-thumbnails
+  "Events that clear the thumbnails of the root frames `frame-ids`, with
+  their component thumbnails, and of the main components `main-ids` of
+  `page-id`."
+  [file-id page-id {:keys [frame-ids main-ids]}]
+  (rx/concat
+   (->> (rx/from frame-ids)
+        (rx/mapcat (fn [id]
+                     (rx/of (clear-thumbnail file-id page-id id "frame")
+                            (clear-thumbnail file-id page-id id "component")))))
+   (->> (rx/from main-ids)
+        (rx/map #(clear-thumbnail file-id page-id % "component")))))
+
 (defn assoc-thumbnail
   [object-id uri]
   (let [prev-uri* (volatile! nil)]
@@ -361,10 +374,12 @@
                  (rx/buffer 2 1)
                  (rx/share))
 
-            ;; All commits stream, indepentendly of the source of the commit
+            ;; All commits stream, indepentendly of the source of the commit.
+            ;; A rollback's rebase is not a commit but changes the data too.
             all-commits-s
             (->> stream
-                 (rx/filter dch/commit?)
+                 (rx/filter #(or (dch/commit? %)
+                                 (ptk/type? ::dch/rebase-commits %)))
                  (rx/map deref)
                  (rx/observe-on :async)
                  (rx/with-latest-from workspace-data-s)

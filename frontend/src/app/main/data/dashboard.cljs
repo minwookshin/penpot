@@ -23,10 +23,13 @@
    [app.main.data.helpers :as dsh]
    [app.main.data.modal :as modal]
    [app.main.data.notifications :as ntf]
+   [app.main.data.persistence :as dps]
    [app.main.data.team :as dtm]
    [app.main.data.websocket :as dws]
    [app.main.repo :as rp]
+   [app.main.router :as rt]
    [app.main.store :as st]
+   [app.util.clipboard :as clipboard]
    [app.util.i18n :as i18n :refer [tr]]
    [app.util.sse :as sse]
    [beicon.v2.core :as rx]
@@ -50,18 +53,28 @@
   (ptk/reify ::initialize
     ptk/WatchEvent
     (watch [_ state stream]
-      (let [stopper    (rx/filter (ptk/type? ::finalize) stream)
-            profile-id (:profile-id state)]
+      (let [stopper         (rx/filter (ptk/type? ::finalize) stream)
+            profile-id      (:profile-id state)
+            organization-id (dm/get-in state [:teams team-id :organization :id])
+            initmsg         {:type :subscribe-team :team-id team-id}]
 
         (->> (rx/merge
               (rx/of (fetch-projects team-id)
-                     (df/fetch-fonts team-id))
+                     (df/fetch-fonts team-id)
+                     (dws/send initmsg))
+              ;; On reconnect, send again the subscription message
+              (->> stream
+                   (rx/filter (ptk/type? ::dws/opened))
+                   (rx/map #(dws/send initmsg)))
               (->> stream
                    (rx/filter (ptk/type? ::dws/message))
                    (rx/map deref)
                    (rx/filter (fn [{:keys [topic] :as msg}]
                                 (or (= topic uuid/zero)
-                                    (= topic profile-id))))
+                                    (= topic profile-id)
+                                    (= topic team-id)
+                                    (when (some? organization-id)
+                                      (= topic organization-id)))))
                    (rx/map process-message)))
 
              (rx/take-until stopper))))))
@@ -99,6 +112,7 @@
 
 (def ^:private schema:search-params
   [:map {:closed true}
+   [:team-id ::sm/uuid]
    [:search-term [:maybe :string]]])
 
 (def ^:private check-search-params
@@ -113,12 +127,10 @@
         (dissoc state :search-result))
 
       ptk/WatchEvent
-      (watch [_ state _]
-        (let [team-id (:current-team-id state)
-              params  (assoc params :team-id team-id)]
-          (->> (rp/cmd! :search-files params)
-               (rx/map (fn [result]
-                         #(assoc % :search-result result)))))))))
+      (watch [_ _ _]
+        (->> (rp/cmd! :search-files params)
+             (rx/map (fn [result]
+                       #(assoc % :search-result result))))))))
 
 ;; --- EVENT: recent-files
 
@@ -209,7 +221,12 @@
         (if (or (nil? selected-project-id)
                 (= selected-project-id project-id))
           (-> state
-              (update :selected-files #(if (contains? % id) (disj % id) (conj % id)))
+              (update :selected-files
+                      (fn [selected]
+                        (let [selected (set selected)]
+                          (if (contains? selected id)
+                            (disj selected id)
+                            (conj selected id)))))
               (assoc :selected-project project-id))
           state)))))
 
@@ -272,6 +289,13 @@
 
 ;; --- EVENT: duplicate-project
 
+(defn project-with-file-count
+  "Loads the file count missing from a duplicated project's RPC response."
+  [{:keys [id] :as project}]
+  (->> (rp/cmd! :get-project-files {:project-id id})
+       (rx/map (fn [files]
+                 (assoc project :count (count files) :is-pinned false)))))
+
 (defn project-duplicated
   [{:keys [id] :as project}]
   (ptk/reify ::project-duplicated
@@ -302,6 +326,7 @@
                                       (str " " copy-count))))
             new-name (cfh/generate-unique-name name unames :suffix-fn suffix-fn)]
         (->> (rp/cmd! :duplicate-project {:project-id id :name new-name})
+             (rx/mapcat project-with-file-count)
              (rx/tap on-success)
              (rx/map project-duplicated)
              (rx/catch on-error))))))
@@ -341,6 +366,26 @@
         (->> (rp/cmd! :update-project-pin params)
              (rx/ignore))))))
 
+;; --- EVENT: copy-link
+
+(defn copy-link
+  "Copy the absolute URL of the route `id` with `params` to the
+  clipboard and confirm it with a toast."
+  [id params]
+  (ptk/reify ::copy-link
+    ptk/WatchEvent
+    (watch [_ state _]
+      (let [url (rt/resolve-uri (:router state) id params)]
+        (->> (rx/from (clipboard/to-clipboard url))
+             (rx/map (fn [_]
+                       (ntf/success (tr "dashboard.success-copy-link"))))
+             (rx/catch (fn [cause]
+                         (let [message (clipboard/error-message cause)]
+                           (when-not message
+                             (log/error :hint "unable to copy link" :cause cause))
+                           (rx/of (ntf/error (or message (tr "errors.generic"))
+                                             {:timeout ntf/default-timeout}))))))))))
+
 ;; --- EVENT: rename-project
 
 (defn rename-project
@@ -354,7 +399,7 @@
 
     ptk/WatchEvent
     (watch [_ _ _]
-      (let [params {:id id :name name}]
+      (let [params (with-meta {:id id :name name} (meta params))]
         (->> (rp/cmd! :rename-project params)
              (rx/ignore))))))
 
@@ -416,7 +461,7 @@
 
     ptk/WatchEvent
     (watch [_ _ _]
-      (let [params (select-keys params [:id :name])]
+      (let [params (with-meta (select-keys params [:id :name]) (meta params))]
         (->> (rp/cmd! :rename-file params)
              (rx/ignore))))))
 
@@ -441,15 +486,18 @@
 
     ptk/WatchEvent
     (watch [_ _ _]
-      (let [params {:id id :is-shared is-shared}]
+      (let [mdata  (meta params)
+            origin (::ev/origin mdata "dashboard")]
         (rx/concat
-         (->> (rp/cmd! :set-file-shared params)
+         (->> (rp/cmd! :set-file-shared (with-meta {:id id :is-shared is-shared} mdata))
               (rx/ignore))
          (when is-shared
            (->> (rp/cmd! :get-file-summary {:id id})
                 (rx/map (fn [summary]
                           (when (-> summary :variants :count pos?)
-                            (ev/event {::ev/name "set-file-variants-shared" ::ev/origin "dashboard"})))))))))))
+                            (ev/event (merge {::ev/name "set-file-variants-shared"
+                                              ::ev/origin origin}
+                                             (select-keys mdata [::ev/context])))))))))))))
 
 (defn set-file-thumbnail
   [file-id thumbnail-id]
@@ -517,34 +565,65 @@
              (rx/map #(with-meta (file-created %) (meta it)))
              (rx/catch on-error))))))
 
-;; --- EVENT: duplicate-file
+;; --- EVENT: duplicate-files
 
-(defn duplicate-file
-  [{:keys [id name] :as params}]
-  (dm/assert! (uuid? id))
-  (dm/assert! (string? name))
-  (ptk/reify ::duplicate-file
+;; Longest wait for the pending changes of a file to be saved before copying it.
+(def ^:private save-wait-timeout-ms 10000)
+
+(defn- notify-duplicated
+  "Tells the user the `n` copies exist. With `unsaved`, warns instead that
+  they miss the changes not saved yet."
+  [n unsaved]
+  (if unsaved
+    (ntf/show {:content (tr "dashboard.duplicate-unsaved-changes" (i18n/c n))
+               :type :toast
+               :level :warning
+               :timeout 8000})
+    (ntf/success (tr "dashboard.success-duplicate-file" (i18n/c n)))))
+
+(defn- copy-files
+  "Copies `files` on the server, then tells the user. A copy that fails
+  ends the stream with its error, so nothing is told."
+  [files]
+  (ptk/reify ::copy-files
     ptk/WatchEvent
     (watch [_ state _]
-      (let [{:keys [on-success on-error]
-             :or {on-success identity
-                  on-error rx/throw}} (meta params)
-            unames (cfh/get-used-names (get state :files))
+      (let [file-ids  (into #{} (map :id) files)
+            ;; The copies hold the server's data, so what is unsaved now is missing
+            unsaved   (dps/unsaved-changes? state file-ids)
+            unames    (cfh/get-used-names (get state :files))
             suffix-fn (fn [copy-count]
                         (str/concat " "
                                     (tr "dashboard.copy-suffix")
                                     (when (> copy-count 1)
-                                      (str " " copy-count))))
-            new-name (cfh/generate-unique-name name unames :suffix-fn suffix-fn)]
-        (->> (rp/cmd! :duplicate-file {:file-id id :name new-name})
-             (rx/tap on-success)
-             (rx/map file-created)
-             (rx/catch on-error))))))
+                                      (str " " copy-count))))]
+        (rx/concat
+         (->> (rx/from files)
+              (rx/merge-map
+               (fn [{:keys [id name]}]
+                 (let [new-name (cfh/generate-unique-name name unames :suffix-fn suffix-fn)]
+                   (->> (rp/cmd! :duplicate-file {:file-id id :name new-name})
+                        (rx/map file-created))))))
+         (rx/of (notify-duplicated (count files) unsaved)))))))
+
+(defn duplicate-files
+  "Sends the pending changes of `files`, copies them and tells the user
+  once every copy exists."
+  [files]
+  (dm/assert! (every? (comp uuid? :id) files))
+  (dm/assert! (every? (comp string? :name) files))
+  (ptk/reify ::duplicate-files
+    ptk/WatchEvent
+    (watch [_ _ _]
+      ;; The copy is made from the server's data: send the pending changes first.
+      (rx/concat
+       (dps/force-persist-files-and-wait (into #{} (map :id) files) save-wait-timeout-ms)
+       (rx/of (copy-files files))))))
 
 ;; --- EVENT: move-files
 
 (defn move-files
-  [{:keys [ids project-id] :as params}]
+  [{:keys [ids project-id origin-project] :as params}]
   (assert (uuid? project-id))
   (assert (sm/check-set-of-uuid ids))
 
@@ -556,7 +635,8 @@
 
     ptk/UpdateEvent
     (update [_ state]
-      (let [origin-project (get-in state [:files (first ids) :project-id])
+      (let [origin-project (or origin-project
+                               (get-in state [:files (first ids) :project-id]))
             update-project (fn [project delta op]
                              (-> project
                                  (update :count #(op % (count ids)))
@@ -573,6 +653,31 @@
         (->> (rp/cmd! :move-files {:ids ids :project-id project-id})
              (rx/tap on-success)
              (rx/catch on-error))))))
+
+(defn move-selected-files
+  "Move the files currently selected in the dashboard to `project-id`.
+
+  The destination project id travels in `params`; the callbacks
+  (`:on-success` and `:on-error`) travel in its metadata. The selection and
+  the origin project are read from the store snapshot that Potok passes to
+  the watch, so a drag that ends before the next React render still uses
+  the current state. Do nothing when there is no selection, the origin is
+  unknown or the destination is the origin: `move-files` updates projects
+  optimistically even with an empty id set."
+  [{:keys [project-id] :as params}]
+  (ptk/reify ::move-selected-files
+    ptk/WatchEvent
+    (watch [_ state _]
+      (let [ids            (set (get state :selected-files))
+            origin-project (:selected-project state)]
+        (if (and (seq ids)
+                 (some? origin-project)
+                 (not= origin-project project-id))
+          (rx/of (move-files (with-meta {:ids ids
+                                         :project-id project-id
+                                         :origin-project origin-project}
+                               (meta params))))
+          (rx/empty))))))
 
 ;; --- EVENT: clone-template
 
@@ -637,9 +742,9 @@
   (ptk/reify ::open-selected-file
     ptk/WatchEvent
     (watch [_ state _]
-      (let [[file-id :as files] (get state :selected-files)]
+      (let [files (get state :selected-files)]
         (if (= 1 (count files))
-          (rx/of (dcm/go-to-workspace :file-id file-id))
+          (rx/of (dcm/go-to-workspace :file-id (first files)))
           (rx/empty))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -647,14 +752,42 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (defn- handle-change-team-role
-  [params]
+  [{:keys [team-id] :as params}]
   (ptk/reify ::handle-change-team-role
     ptk/WatchEvent
-    (watch [_ _ _]
-      (rx/of (dcm/change-team-role params)
-             (modal/hide)))))
+    (watch [_ state _]
+      (rx/concat
+       (rx/of (dcm/change-team-role params)
+              (modal/hide))
+       ;; The open members list shows the old role (and, after an
+       ;; ownership transfer, the old owner) until it is fetched again
+       (when (= team-id (:current-team-id state))
+         (rx/of (dtm/fetch-members team-id)))))))
+
+(defn- handle-organization-member-role-change
+  "Handle :organization-member-role-change websocket messages: the
+  organization owner changed a member between Editor and Viewer, so the
+  role selectors of the current team lock or unlock. The message comes on
+  the organization topic, which the dashboard only follows for a team of
+  that organization."
+  []
+  (ptk/reify ::handle-organization-member-role-change
+    ptk/WatchEvent
+    (watch [_ state _]
+      (let [team-id (:current-team-id state)
+            admin?  (dm/get-in state [:teams team-id :permissions :is-admin])]
+        (rx/concat
+         (rx/of (dtm/fetch-members team-id))
+         ;; The pending invitations are an admin only list
+         (when admin?
+           (rx/of (dtm/fetch-invitations))))))))
 
 (defn- handle-user-organization-change
+  "Handle :user-organization-change websocket messages.
+  `organization-id`, `organization-name` and `notification` come from the
+  server-published message (see backend app.rpc.notifications/
+  notify-user-organization-change); `notification` is a translation key
+  resolved here, dynamic by design."
   [{:keys [organization-id organization-name notification]}]
   (ptk/reify ::handle-user-organization-change
     ptk/WatchEvent
@@ -662,6 +795,10 @@
       (when (and notification (contains? cf/flags :admin-console))
         (let [team-id (:current-team-id state)
               team    (dm/get-in state [:teams team-id])]
+          ;; Execution time translation strings (keys sent by the backend):
+          ;;   (tr "dashboard.user-no-longer-belong-organization")
+          ;; notification is a server-provided key, dynamic by design
+          #_{:clj-kondo/ignore [:penpot/tr-dynamic]}
           (rx/of (ntf/show {:content (tr notification organization-name)
                             :type :toast
                             :level :info
@@ -703,21 +840,26 @@
   (case type
     :notification            (dcm/handle-notification msg)
     :team-role-change        (handle-change-team-role msg)
+    :team-permissions-change (dcm/change-team-permissions msg)
     :team-membership-change  (dcm/team-membership-change msg)
     :team-organization-change         (dcm/handle-change-team-organization msg)
     :user-organization-change         (handle-user-organization-change msg)
     :organization-deleted    (handle-organization-deleted msg)
     :organization-change-sso (dcm/handle-organization-change-sso msg)
+    :organization-member-role-change (handle-organization-member-role-change)
     nil))
 
 
 ;; --- Delete files immediately
 
 (defn- delete-files
-  [{:keys [team-id ids on-success on-error]}]
+  "Deletes the files `ids` forever, and the trashed projects
+  `project-ids` with them."
+  [{:keys [team-id ids project-ids on-success on-error]}]
   (assert (uuid? team-id))
   (assert (set? ids))
   (assert (every? uuid? ids))
+  (assert (every? uuid? project-ids))
   (assert (fn? on-success))
   (assert (fn? on-error))
 
@@ -726,14 +868,16 @@
     (watch [_ _ _]
       (let [progress-hint #(tr "dashboard.progress-notification.deleting-files")
             slow-hint     #(tr "dashboard.progress-notification.slow-delete")
-            stream        (->> (rp/cmd! ::sse/permanently-delete-team-files {:team-id team-id :ids ids})
+            params        (cond-> {:team-id team-id :ids ids}
+                            (seq project-ids) (assoc :project-ids (set project-ids)))
+            stream        (->> (rp/cmd! ::sse/permanently-delete-team-files params)
                                (rx/share))]
         (rx/merge
          (rx/of (dcm/initialize-progress
                  {:slow-progress-threshold
                   mconst/default-slow-progress-threshold
                   :total (count ids)
-                  :hints {:progress progress-hint
+                  :hints {:normal progress-hint
                           :slow slow-hint}}))
 
          (->> stream
@@ -764,10 +908,11 @@
                            (on-error error))))))))))
 
 (defn delete-files-immediately
-  [{:keys [team-id ids] :as params}]
+  [{:keys [team-id ids project-ids] :as params}]
   (assert (uuid? team-id))
   (assert (set? ids))
   (assert (every? uuid? ids))
+  (assert (every? uuid? project-ids))
 
   (ptk/reify ::delete-files-immediately
     ptk/WatchEvent
@@ -793,6 +938,7 @@
                (delete-files
                 {:team-id team-id
                  :ids ids
+                 :project-ids project-ids
                  :on-success on-success
                  :on-error on-error}))))))
 
@@ -827,6 +973,7 @@
                (delete-files
                 {:team-id team-id
                  :ids ids
+                 :project-ids #{id}
                  :on-success on-success
                  :on-error on-error}))))))
 
@@ -853,7 +1000,7 @@
                  {:slow-progress-threshold
                   mconst/default-slow-progress-threshold
                   :total (count ids)
-                  :hints {:progress progress-hint
+                  :hints {:normal progress-hint
                           :slow slow-hint}}))
 
          (let [stream (->> (rp/cmd! ::sse/restore-deleted-team-files {:team-id team-id :ids ids})

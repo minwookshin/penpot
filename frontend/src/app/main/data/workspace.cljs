@@ -9,6 +9,7 @@
    [app.common.attrs :as attrs]
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.changes :as cpc]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.files.variant :as cfv]
@@ -24,6 +25,7 @@
    [app.common.types.component :as ctc]
    [app.common.types.components-list :as ctkl]
    [app.common.types.shape :as cts]
+   [app.common.types.shape.layout :as ctl]
    [app.common.types.tokens-lib :as ctob]
    [app.common.types.variant :as ctv]
    [app.common.uuid :as uuid]
@@ -55,7 +57,6 @@
    [app.main.data.workspace.layers :as dwly]
    [app.main.data.workspace.layout :as layout]
    [app.main.data.workspace.libraries :as dwl]
-   [app.main.data.workspace.mcp :as mcp]
    [app.main.data.workspace.notifications :as dwn]
    [app.main.data.workspace.pages :as dwpg]
    [app.main.data.workspace.path :as dwdp]
@@ -65,6 +66,8 @@
    [app.main.data.workspace.shapes :as dwsh]
    [app.main.data.workspace.texts :as dwtxt]
    [app.main.data.workspace.thumbnails :as dwth]
+   [app.main.data.workspace.tokens.correction :as dwtc]
+   [app.main.data.workspace.tokens.progress :as dwtpr]
    [app.main.data.workspace.transforms :as dwt]
    [app.main.data.workspace.undo :as dwu]
    [app.main.data.workspace.variants :as dwva]
@@ -77,7 +80,6 @@
    [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.router :as rt]
-   [app.plugins.register :as preg]
    [app.render-wasm :as wasm]
    [app.render-wasm.api :as wasm.api]
    [app.util.dom :as dom]
@@ -145,11 +147,11 @@
   (log/inf :hint "resolve file"
            :file-id (str (:id file))
            :features (str/join " " (:features file)))
+  ;; fpmap/resolve-file guarantees resolved data or an error; there is
+  ;; no leftover-pointer case to handle here.
   (->> (fpmap/resolve-file file)
        (rx/map :data)
-       (rx/map
-        (fn [data]
-          (assoc file :data (d/removem (comp t/pointer? val) data))))))
+       (rx/map #(assoc file :data %))))
 
 (defn- check-libraries-synchronization
   [file-id libraries]
@@ -191,15 +193,20 @@
                        (rx/merge
                         (->> (rx/from libraries)
                              (rx/merge-map
-                              (fn [{:keys [id synced-at is-indirect]}]
+                              (fn [{:keys [id synced-at is-indirect] :as library}]
                                 (->> (rp/cmd! :get-file {:id id :features features})
                                      (rx/map (fn [file]
                                                (-> file
                                                    (assoc :synced-at synced-at)
                                                    (assoc :library-of file-id)
-                                                   (assoc :is-indirect is-indirect)))))))
-                             (rx/mapcat resolve-file)
-                             (rx/map library-resolved))
+                                                   (assoc :is-indirect is-indirect))))
+                                     (rx/mapcat resolve-file)
+                                     (rx/map library-resolved)
+                                     ;; A broken library must not break the whole file
+                                     (rx/catch (fn [cause]
+                                                 (if (dwl/broken-library-error? cause)
+                                                   (rx/of (dwl/library-load-failed file-id library cause))
+                                                   (rx/throw cause))))))))
                         (->> (rx/from libraries)
                              (rx/map :id)
                              (rx/mapcat (fn [file-id]
@@ -212,41 +219,150 @@
              (rx/take-until stopper-s))))))
 
 
+(def ^:private position-data-chunk-size
+  "Max texts measured per turn before yielding to the event loop."
+  16)
+
+(defn- text-needs-position-data?
+  [shape]
+  (and (cfh/text-shape? shape)
+       (nil? (:position-data shape))))
+
+(defn- shape-ready-for-position-data?
+  "True when the shape still needs layout and, if WASM is up, is in the pool.
+  Checking `has-shape` avoids `use-shape` creating a missing id as a Rect."
+  [shape]
+  (and (text-needs-position-data? shape)
+       (or (not (wasm.api/initialized?))
+           (true? (wasm.api/has-shape (:id shape))))))
+
+(defn- position-data-change
+  [page-id shape]
+  {:type :mod-obj
+   :id (:id shape)
+   :page-id page-id
+   :operations
+   [{:type :set
+     :attr :position-data
+     :val (wasm.api/calculate-position-data shape)
+     :ignore-touched true
+     :ignore-geometry true}]})
+
+(defn- commit-position-data-changes
+  [it file-id changes]
+  (dch/commit-changes
+   {:redo-changes changes
+    :undo-changes []
+    :save-undo? false
+    :origin it
+    :file-id file-id
+    :tags #{:position-data}
+    :skip-component-sync? true
+    ;; position-data is not a WASM attribute; skip the no-op sync/render
+    :ignore-wasm? true
+    ;; Derived from the text, so it follows it while saves fail
+    :ignore-save-lock true}))
+
+(defn- shapes-missing-position-data
+  [objects]
+  (reduce-kv
+   (fn [result _ shape]
+     (cond-> result
+       (text-needs-position-data? shape) (conj shape)))
+   []
+   objects))
+
+(defn- position-data-stopper
+  "Stop paint waits and chunk fills when the page or workspace goes away.
+  Reload initializes the workspace again without finalizing it."
+  [stream]
+  (rx/filter
+   (fn [event]
+     (let [event-type (ptk/type event)]
+       (or (= event-type ::dwpg/finalize-page)
+           (= event-type ::dwpg/initialize-page)
+           (= event-type ::finalize-workspace)
+           (= event-type ::initialize-workspace))))
+   stream))
+
+(defn- fill-position-data-chunk
+  "Re-read each id from current state so a later chunk cannot commit a
+  stale snapshot after a page change or a newer text edit."
+  [origin file-id page-id ids]
+  (ptk/reify ::fill-position-data-chunk
+    ptk/WatchEvent
+    (watch [_ state _]
+      (if-not (and (= file-id (:current-file-id state))
+                   (= page-id (:current-page-id state)))
+        (rx/empty)
+        (let [objects (dsh/lookup-page-objects state file-id page-id)
+              changes (->> ids
+                           (keep #(get objects %))
+                           (filter shape-ready-for-position-data?)
+                           (mapv #(position-data-change page-id %)))]
+          (if (d/not-empty? changes)
+            (rx/of (commit-position-data-changes origin file-id changes))
+            (rx/empty)))))))
+
+(defn page-shapes-loaded
+  "Event emitted when the renderer holds the shapes of `page-id`."
+  [page-id]
+  (ptk/data-event ::page-shapes-loaded {:page-id page-id}))
+
 (defn update-page-position-data
+  "Fill missing text `:position-data` via WASM layout. Work is split into
+  small chunks with async yields so a large page does not freeze the UI
+  in one turn."
   ([]
    (update-page-position-data nil nil))
   ([file-id page-id]
    (ptk/reify ::update-page-position-data
      ptk/WatchEvent
-     (watch [it state _]
+     (watch [it state stream]
        (let [file-id (or file-id (:current-file-id state))
              page-id (or page-id (:current-page-id state))
-             changes
-             (reduce-kv
-              (fn [result _ shape]
-                (if (and (cfh/text-shape? shape)
-                         (nil? (:position-data shape)))
-                  (conj result
-                        {:type :mod-obj
-                         :id (:id shape)
-                         :page-id page-id
-                         :operations
-                         [{:type :set
-                           :attr :position-data
-                           :val (wasm.api/calculate-position-data shape)
-                           :ignore-touched true
-                           :ignore-geometry true}]})
-                  result))
-              []
-              (dsh/lookup-page-objects state file-id page-id))]
-         (if (d/not-empty? changes)
-           (rx/of (dch/commit-changes
-                   {:redo-changes changes :undo-changes []
-                    :save-undo? false
-                    :origin it
-                    :tags #{:position-data}
-                    :skip-component-sync? true}))
-           (rx/empty)))))))
+             ids     (->> (shapes-missing-position-data
+                           (dsh/lookup-page-objects state file-id page-id))
+                          (mapv :id))]
+         (if (empty? ids)
+           (rx/empty)
+           (->> (rx/from (partition-all position-data-chunk-size ids))
+                (rx/mapcat
+                 (fn [chunk]
+                   (->> (rx/of (fill-position-data-chunk it file-id page-id chunk))
+                        (rx/observe-on :async))))
+                (rx/take-until (position-data-stopper stream)))))))))
+
+(defn schedule-page-position-data
+  "Run `update-page-position-data` after the first WASM paint so reveal is
+  not contested by text layout. Without WASM, runs immediately."
+  [file-id page-id]
+  (ptk/reify ::schedule-page-position-data
+    ptk/WatchEvent
+    (watch [_ state stream]
+      (if (features/active-feature? state "render-wasm/v1")
+        (->> stream
+             (rx/filter (ptk/type? ::wasm.api/page-painted))
+             (rx/filter #(= page-id (deref %)))
+             (rx/take 1)
+             (rx/take-until (position-data-stopper stream))
+             (rx/map (fn [_] (update-page-position-data file-id page-id))))
+        (rx/of (update-page-position-data file-id page-id))))))
+
+(defn get-text-position-data
+  "Pairs of `[id position-data]` for the texts added or modified by `commits`.
+  Nil while shapes load; `update-page-position-data` fills nil data when the
+  page is next loaded."
+  [commits objects]
+  (let [loading? @wasm.api/shapes-loading?]
+    (->> commits
+         (mapcat :redo-changes)
+         (filter #(contains? #{:mod-obj :add-obj} (:type %)))
+         (filter #(cfh/text-shape? objects (:id %)))
+         (map #(vector
+                (:id %)
+                (when-not loading?
+                  (wasm.api/calculate-position-data (get objects (:id %)))))))))
 
 (defn- workspace-initialized
   [file-id]
@@ -259,15 +375,8 @@
 
     ptk/WatchEvent
     (watch [_ _ _]
-      (rx/merge
-       (rx/of (dp/check-open-plugin)
-              (fdf/fix-deleted-fonts-for-local-library file-id))
-       (if (contains? cf/flags :mcp)
-         ;; We wait the plugin runtime to be ready before launch the
-         ;; mcp initialization
-         (->> (rx/from (preg/wait-for-runtime))
-              (rx/map (fn [_] (mcp/init))))
-         (rx/empty))))))
+      (rx/of (dp/check-open-plugin)
+             (fdf/fix-deleted-fonts-for-local-library file-id)))))
 
 (defn- compute-shape-stats
   "Compute shape statistics in a single pass over pages-index.
@@ -320,7 +429,24 @@
                                 ::ev/name "open-workspace-file"
                                 ::ev/origin "workspace"
                                 :file-id file-id
-                                :team-id team-id)))))))
+                                :team-id team-id
+                                :renderer (features/get-active-renderer state))))))))
+
+(defn- restore-pending-changes
+  "Applies the edits still waiting to be saved to a freshly loaded `file`.
+  An edit that no longer applies to the loaded data leaves the file as the
+  server sent it; the save queue keeps the edits either way."
+  [state file]
+  (let [changes (dps/pending-file-changes state file)]
+    (if (empty? changes)
+      file
+      (try
+        (update file :data cpc/process-changes changes false)
+        (catch :default cause
+          (log/wrn :hint "unable to restore pending changes"
+                   :file-id (dm/str (:id file))
+                   :cause cause)
+          file)))))
 
 (defn- bundle-fetched
   [{:keys [file file-id thumbnails] :as bundle}]
@@ -331,9 +457,11 @@
 
     ptk/UpdateEvent
     (update [_ state]
-      (-> state
-          (assoc :thumbnails (d/update-vals thumbnails (fn [uri] {:uri uri :rendered-at nil})))
-          (update :files assoc file-id file)))))
+      (let [file (restore-pending-changes state file)]
+        (-> state
+            (assoc :thumbnails (d/update-vals thumbnails (fn [uri] {:uri uri :rendered-at nil})))
+            (update :files assoc file-id file)
+            (dps/forget-other-versions file))))))
 
 (defn zoom-to-frame
   []
@@ -408,7 +536,12 @@
 
     ptk/WatchEvent
     (watch [_ state stream]
-      (let [stoper-s     (rx/filter (ptk/type? ::finalize-workspace) stream)
+      ;; Fresh deleted-font scan memo for this file open (also covers reload).
+      (fdf/clear-fixed-pages-state)
+      (let [;; A reload starts a new `initialize-workspace`, which replaces these streams
+            stoper-s     (rx/filter #(or (ptk/type? ::finalize-workspace %)
+                                         (ptk/type? ::initialize-workspace %))
+                                    stream)
             rparams      (rt/get-params state)
             features     (features/get-enabled-features state team-id)
             render-wasm-enabled? (features/active-feature? state "render-wasm/v1")
@@ -460,6 +593,8 @@
                        (rx/of (dpj/initialize-project (:project-id file))
                               (dwn/initialize team-id file-id)
                               (dwsl/initialize-shape-layout)
+                              (dwtc/initialize file-id)
+                              (dwtpr/initialize)
                               (dwtxt/initialize-text-reflow)
                               (fetch-libraries file-id features)
                               (-> (workspace-initialized file-id)
@@ -508,12 +643,15 @@
                (rx/of (dwcm/watch-comment-thread-position-changes stoper-s))
 
                ;; Resize auto-grow text shapes whose selrect does not match
-               ;; the WASM text layout once their fonts finish loading.
+               ;; the WASM text layout (on page load or once their fonts
+               ;; finish loading). These automatic heals record no undo
+               ;; step, so Ctrl+Z reverts the user's own last edit.
                (->> stream
                     (rx/filter (ptk/type? :app.render-wasm.api/stale-text-selrects))
                     (rx/map deref)
                     (rx/map (fn [{:keys [ids]}]
-                              (dwwt/resize-wasm-text-all ids {:skip-component-sync? true}))))
+                              (dwwt/resize-wasm-text-all ids {:skip-component-sync? true
+                                                              :save-undo? false}))))
 
                (let [local-commits-s
                      (->> stream
@@ -527,7 +665,8 @@
                      notifier-s
                      (rx/merge
                       (->> local-commits-s (rx/debounce 1000))
-                      (->> stream (rx/filter dps/force-persist?)))
+                      (->> stream (rx/filter #(or (dps/force-persist? %)
+                                                  (= % ::layout-texts)))))
 
                      objects-s
                      (rx/from-atom refs/workspace-page-objects {:emit-current-value? true})
@@ -540,13 +679,7 @@
                       (rx/with-latest-from objects-s)
                       (rx/map
                        (fn [[commits objects]]
-                         (->> commits
-                              (mapcat :redo-changes)
-                              (filter #(contains? #{:mod-obj :add-obj} (:type %)))
-                              (filter #(cfh/text-shape? objects (:id %)))
-                              (map #(vector
-                                     (:id %)
-                                     (wasm.api/calculate-position-data (get objects (:id %))))))))
+                         (get-text-position-data commits objects)))
 
                       (rx/with-latest-from current-page-id-s)
                       (rx/map
@@ -568,20 +701,23 @@
                               {:redo-changes changes :undo-changes []
                                :save-undo? false
                                :tags #{:position-data}
-                               :skip-component-sync? true})))))
+                               :skip-component-sync? true
+                               ;; Derived from commits already made, rollbacks included
+                               :ignore-save-lock true})))))
                       (rx/take-until stoper-s)))
 
                (->> stream
                     (rx/filter dch/commit?)
                     (rx/map deref)
                     (rx/mapcat
-                     (fn [{:keys [save-undo? undo-changes redo-changes undo-group tags stack-undo? selected-before]}]
+                     (fn [{:keys [save-undo? undo-changes redo-changes undo-group tags stack-undo? selected-before translation?]}]
                        (if (and save-undo? (seq undo-changes))
                          (let [entry {:undo-changes undo-changes
                                       :redo-changes redo-changes
                                       :undo-group undo-group
                                       :tags tags
-                                      :selected-before selected-before}]
+                                      :selected-before selected-before
+                                      :translation (boolean translation?)}]
                            (rx/of (dwu/append-undo entry stack-undo?)))
                          (rx/empty))))))
 
@@ -601,6 +737,7 @@
           ;; FIXME: revisit
           (dissoc
            :current-file-id
+           :workspace-ready
            :workspace-editor-state
            :workspace-wasm-editor-styles
            :workspace-media-objects
@@ -608,16 +745,23 @@
            :workspace-tokens
            :workspace-undo
            :workspace-versions)
-          (update :workspace-global dissoc :read-only? :preview-id :default-font)
+          (update :workspace-global dissoc :read-only? :preview-id :default-font
+                  :persistence-lock)
           (assoc-in [:workspace-global :options-mode] :design)
           (update :files d/update-vals #(dissoc % :data))))
 
     ptk/WatchEvent
     (watch [_ state _]
+      (t/clear-uuid-cache)
+      ;; Drop deleted-font page memo so the next open can remap after a
+      ;; font upload that landed while this file was closed.
+      (fdf/clear-fixed-pages-state)
       (let [project-id (:current-project-id state)]
         (rx/of (dwn/finalize file-id)
                (dpj/finalize-project project-id)
                (dwsl/finalize-shape-layout)
+               (dwtc/finalize)
+               (dwtpr/finalize)
                (dwtxt/finalize-text-reflow)
                (dwcl/stop-picker)
                (dwc/set-workspace-visited)
@@ -728,6 +872,37 @@
     (update [_ state]
       (assoc-in state [:workspace-local :shape-for-rename] id))))
 
+(defn- rename-variant-main
+  "Apply a layers-panel formula to one variant main.
+
+   A valid formula updates the property names and values. Any other
+   text keeps the current malformed path: values are cleared and the
+   text is stored as the variant error."
+  [file-id shape name]
+  (ptk/reify ::rename-variant-main
+    ptk/WatchEvent
+    (watch [_ state _]
+      (let [file-data          (dsh/lookup-file-data state file-id)
+            component-id       (:component-id shape)
+            component          (ctkl/get-component file-data component-id)
+            variant-id         (:variant-id shape)
+            variant-properties (:variant-properties component)]
+        (if (ctv/valid-properties-formula? name)
+          (rx/of (dwva/update-properties-names-and-values
+                  component-id
+                  variant-id
+                  variant-properties
+                  (ctv/properties-formula->map name))
+                 (dwva/remove-empty-properties variant-id)
+                 (dwva/update-error component-id))
+          (rx/of (dwva/update-properties-names-and-values
+                  component-id
+                  variant-id
+                  variant-properties
+                  [])
+                 (dwva/remove-empty-properties variant-id)
+                 (dwva/update-error component-id name)))))))
+
 (defn end-rename-shape
   "End the ongoing shape rename process"
   ([] (end-rename-shape nil nil))
@@ -742,25 +917,32 @@
        (when-let [shape-id (d/nilv shape-id (dm/get-in state [:workspace-local :shape-for-rename]))]
          (let [shape        (dsh/lookup-shape state shape-id)
                name         (str/trim name)
-               clean-name   (cpn/clean-path name)
-               valid?       (and (not (str/ends-with? name "/"))
-                                 (string? clean-name)
-                                 (not (str/blank? clean-name)))
+               clean-name   (cpn/normalize-path-name name)
                component-id (:component-id shape)
-               undo-id (js/Symbol)]
+               undo-id      (js/Symbol)]
 
-           (when valid?
+           (cond
+             ;; Variant formula edits go through rename-shape-or-variant.
+             ;; A variant main must not fall through to a plain rename.
+             (ctc/is-variant-main? shape)
+             (rx/empty)
+
+             (some? clean-name)
              (if (ctc/is-variant-container? shape)
                ;; Rename the full variant when it is a variant container
                (rx/of (dwva/rename-variant shape-id clean-name))
                (rx/of
                 (dwu/start-undo-transaction undo-id)
-                ;; Rename the shape if string is not empty/blank
-                (update-shape shape-id {:name clean-name})
 
-                ;; Update the component in case shape is a main instance
+                ;; Rename the component in case shape is a main instance.
+                ;; Note that this needs to be done before the shape rename,
+                ;; because the shape validation of the rename checks that the
+                ;; main instance name matches its component.
                 (when (and (some? component-id) (ctc/main-instance? shape))
                   (dwl/rename-component component-id clean-name))
+
+                ;; Rename the shape if string is not empty/blank
+                (update-shape shape-id {:name clean-name})
                 (dwh/dehighlight-shape shape-id)
                 (dwu/commit-undo-transaction undo-id))))))))))
 
@@ -773,32 +955,12 @@
      (watch [_ state _]
        (let [file-id (d/nilv file-id (:current-file-id state))
              page-id (d/nilv page-id (:current-page-id state))
-
-             file-data (dsh/lookup-file-data state file-id)
-             shape
-             (-> (dsh/lookup-page-objects state file-id page-id)
-                 (get id))
-
-             is-variant? (ctc/is-variant? shape)
-             variant-id (when is-variant? (:variant-id shape))
-             variant-name (when is-variant? (:variant-name shape))
-             component-id (:component-id shape)
-             component (ctkl/get-component file-data (:component-id shape))
-             variant-properties (:variant-properties component)]
-         (cond
-           (and variant-name (ctv/valid-properties-formula? name))
-           (rx/of (dwva/update-properties-names-and-values
-                   component-id variant-id variant-properties (ctv/properties-formula->map name))
-                  (dwva/remove-empty-properties variant-id)
-                  (dwva/update-error component-id))
-
-           variant-name
-           (rx/of (dwva/update-properties-names-and-values
-                   component-id variant-id variant-properties {})
-                  (dwva/remove-empty-properties variant-id)
-                  (dwva/update-error component-id name))
-
-           :else
+             shape   (-> (dsh/lookup-page-objects state file-id page-id)
+                         (get id))
+             name    (str/trim name)]
+         (if (ctc/variant-formula-rename? shape name)
+           ;; update-properties-names-and-values clears :shape-for-rename.
+           (rx/of (rename-variant-main file-id shape name))
            (rx/of (end-rename-shape id name))))))))
 
 ;; --- Update Selected Shapes attrs
@@ -1059,17 +1221,20 @@
    (ptk/reify ::align-objects
      ptk/WatchEvent
      (watch [_ state _]
-       (let [objects  (dsh/lookup-page-objects state)
-             selected (or selected (dsh/lookup-selected state))
-             moved    (if (= 1 (count selected))
-                        (align-object-to-parent objects (first selected) axis)
-                        (align-objects-list objects selected axis))
-             undo-id (js/Symbol)]
+       (let [objects    (dsh/lookup-page-objects state)
+             selected   (or selected (dsh/lookup-selected state))
+             moved      (if (= 1 (count selected))
+                          (align-object-to-parent objects (first selected) axis)
+                          (align-objects-list objects selected axis))
+             layout-ids (filterv (partial ctl/any-layout-descent-id? objects) selected)
+             undo-id    (js/Symbol)]
          (when (can-align? selected objects)
-           (rx/of (dwu/start-undo-transaction undo-id)
-                  (dwt/position-shapes moved)
-                  (ptk/data-event :layout/update {:ids selected})
-                  (dwu/commit-undo-transaction undo-id))))))))
+           (rx/concat
+            (rx/of (dwu/start-undo-transaction undo-id)
+                   (dwt/position-shapes moved))
+            (when (seq layout-ids)
+              (rx/of (ptk/data-event :layout/update {:ids layout-ids})))
+            (rx/of (dwu/commit-undo-transaction undo-id)))))))))
 
 (defn can-distribute? [selected]
   (cond
@@ -1088,17 +1253,20 @@
    (ptk/reify ::distribute-objects
      ptk/WatchEvent
      (watch [_ state _]
-       (let [page-id   (:current-page-id state)
-             objects   (dsh/lookup-page-objects state page-id)
-             selected  (or ids (dsh/lookup-selected state))
-             moved     (-> (map #(get objects %) selected)
-                           (gal/distribute-space axis))
-             undo-id  (js/Symbol)]
+       (let [page-id    (:current-page-id state)
+             objects    (dsh/lookup-page-objects state page-id)
+             selected   (or ids (dsh/lookup-selected state))
+             moved      (-> (map #(get objects %) selected)
+                            (gal/distribute-space axis))
+             layout-ids (filterv (partial ctl/any-layout-descent-id? objects) selected)
+             undo-id    (js/Symbol)]
          (when (can-distribute? selected)
-           (rx/of (dwu/start-undo-transaction undo-id)
-                  (dwt/position-shapes moved)
-                  (ptk/data-event :layout/update {:ids selected})
-                  (dwu/commit-undo-transaction undo-id))))))))
+           (rx/concat
+            (rx/of (dwu/start-undo-transaction undo-id)
+                   (dwt/position-shapes moved))
+            (when (seq layout-ids)
+              (rx/of (ptk/data-event :layout/update {:ids layout-ids})))
+            (rx/of (dwu/commit-undo-transaction undo-id)))))))))
 
 ;; --- Shape Proportions
 
@@ -1201,32 +1369,38 @@
          (update-in state [:workspace-assets :selected] dissoc file-id)
          (update state :workspace-assets dissoc :selected))))))
 
+(defn- get-primary-component-for-assets
+  "The component the assets panel must show for `component-id`: the primary
+  variant when the component belongs to a variant set, the component itself
+  otherwise. The selection and the scroll target must agree on it."
+  [state component-id]
+  (let [file-id (:current-file-id state)
+        fdata   (dsh/lookup-file-data state file-id)]
+    (cfv/get-primary-component fdata component-id)))
+
 (defn show-component-in-assets
   [component-id]
 
   (ptk/reify ::show-component-in-assets
     ptk/WatchEvent
     (watch [_ state _]
-      (let [file-id   (:current-file-id state)
-            fdata     (dsh/lookup-file-data state file-id)
-            component (cfv/get-primary-component fdata component-id)
-            cpath     (:path component)
-            cpath     (cpn/split-path cpath)
-            paths     (map (fn [i] (cpn/join-path (take (inc i) cpath)))
-                           (range (count cpath)))]
+      (let [file-id           (:current-file-id state)
+            primary-component (get-primary-component-for-assets state component-id)
+            cpath             (:path primary-component)
+            cpath             (cpn/split-path cpath)
+            paths             (map (fn [i] (cpn/join-path (take (inc i) cpath)))
+                                   (range (count cpath)))]
         (rx/concat
          (rx/from (map #(set-assets-group-open file-id :components % true) paths))
          (rx/of (dcm/go-to-workspace :layout :assets)
                 (set-assets-section-open file-id :library true)
                 (set-assets-section-open file-id :components true)
-                (select-single-asset file-id (:id component) :components)))))
+                (select-single-asset file-id (:id primary-component) :components)))))
 
     ptk/EffectEvent
     (effect [_ state _]
-      (let [file-id   (:current-file-id state)
-            fdata     (dsh/lookup-file-data state file-id)
-            component (cfv/get-primary-component fdata component-id)
-            wrapper-id (str "component-shape-id-" (:id component))]
+      (let [primary-component (get-primary-component-for-assets state component-id)
+            wrapper-id        (str "component-shape-id-" (:id primary-component))]
         (tm/schedule-on-idle #(dom/scroll-into-view-if-needed! (dom/get-element wrapper-id)))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -1256,10 +1430,18 @@
 
             no-bool-shapes? (->> all-selected (some (comp #{:frame :text} :type)))]
 
-        (if (and (some? shape) (not (contains? selected (:id shape))))
+        (cond
+          ;; A shape missing from the current page can never become
+          ;; selected, so selecting it and retrying would recurse forever
+          (and (some? shape) (not (contains? objects (:id shape))))
+          (rx/empty)
+
+          (and (some? shape) (not (contains? selected (:id shape))))
           (rx/concat
            (rx/of (dws/select-shape (:id shape)))
            (rx/of (show-shape-context-menu params)))
+
+          :else
           (rx/of (show-context-menu
                   (-> params
                       (assoc
@@ -1372,7 +1554,41 @@
              page    (dsh/lookup-page state page-id)
              changes (-> (pcb/empty-changes it)
                          (pcb/with-page page)
-                         (pcb/mod-page {:background (:color color)}))]
+                         (pcb/mod-page {:background (:color color)
+                                        :background-token nil}))]
+         (rx/of (dch/commit-changes changes)))))))
+
+(defn apply-canvas-color-token
+  "Sets the canvas background to the resolved value of `token` and
+  remembers it as the applied token, so the background badge shows it."
+  ([color token-name]
+   (apply-canvas-color-token nil color token-name))
+  ([page-id color token-name]
+   (ptk/reify ::apply-canvas-color-token
+     ptk/WatchEvent
+     (watch [it state _]
+       (let [page-id (or page-id (:current-page-id state))
+             page    (dsh/lookup-page state page-id)
+             changes (-> (pcb/empty-changes it)
+                         (pcb/with-page page)
+                         (pcb/mod-page {:background color
+                                        :background-token token-name}))]
+         (rx/of (dch/commit-changes changes)))))))
+
+(defn detach-canvas-color-token
+  "Removes the applied-token link from the canvas background, keeping
+  the current background color as a plain value."
+  ([]
+   (detach-canvas-color-token nil))
+  ([page-id]
+   (ptk/reify ::detach-canvas-color-token
+     ptk/WatchEvent
+     (watch [it state _]
+       (let [page-id (or page-id (:current-page-id state))
+             page    (dsh/lookup-page state page-id)
+             changes (-> (pcb/empty-changes it)
+                         (pcb/with-page page)
+                         (pcb/mod-page {:background-token nil}))]
          (rx/of (dch/commit-changes changes)))))))
 
 (defn change-pixel-grid-color
@@ -1443,26 +1659,6 @@
     (watch [_ state _]
       (let [orphans (set (into [] (keys (find-orphan-shapes state))))]
         (rx/of (dwsh/relocate-shapes orphans uuid/zero 0 true))))))
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Sitemap
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
-(defn start-rename-page-item
-  [id]
-  (ptk/reify ::start-rename-page-item
-    ptk/UpdateEvent
-    (update [_ state]
-      (assoc-in state [:workspace-local :page-item] id))))
-
-(defn stop-rename-page-item
-  []
-  (ptk/reify ::stop-rename-page-item
-    ptk/UpdateEvent
-    (update [_ state]
-      (let [local (-> (:workspace-local state)
-                      (dissoc :page-item))]
-        (assoc state :workspace-local local)))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Components annotations
@@ -1568,13 +1764,6 @@
         (js/console.log "Copies no ref" (count copies-no-ref) (clj->js copies-no-ref))
         (js/console.log "Childs no ref" (count childs-no-ref) (clj->js childs-no-ref))))))
 
-(defn set-clipboard-style
-  [style]
-  (ptk/reify ::set-clipboard-style
-    ptk/UpdateEvent
-    (update [_ state]
-      (assoc-in state [:workspace-global :clipboard-style] style))))
-
 (defn- layers-search-config
   [mode]
   {:open? true
@@ -1637,6 +1826,7 @@
 (dm/export dwt/update-positions)
 (dm/export dwt/flip-horizontal-selected)
 (dm/export dwt/flip-vertical-selected)
+(dm/export dwt/scale-selected)
 (dm/export dwly/set-opacity)
 
 ;; Common
@@ -1739,6 +1929,9 @@
 (dm/export dwpg/initialize-page)
 (dm/export dwpg/finalize-page)
 (dm/export dwpg/create-page)
+(dm/export dwpg/create-page-and-focus)
+(dm/export dwpg/start-rename-page-item)
+(dm/export dwpg/stop-rename-page-item)
 (dm/export dwpg/duplicate-page)
 (dm/export dwpg/rename-page)
 (dm/export dwpg/delete-page)

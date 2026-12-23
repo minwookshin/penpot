@@ -1,0 +1,47 @@
+# zizmor configuration — https://docs.zizmor.sh/configuration/
+#
+# Every audit is enforced for every workflow. New workflows are checked with
+# no exceptions. The entries below are the only remaining ones, and each is
+# marked as either a pending clean-up or an accepted risk with its reason.
+# Remove a file from a list in the same PR that fixes it, and the whole rule
+# entry once its list is empty.
+rules:
+  # Accepted: wrangler is added with `pnpm add wrangler@latest` before each
+  # deploy instead of being a dependency of the plugins workspace. Only used
+  # to publish to Cloudflare; not worth adding to the workspace.
+  adhoc-packages:
+    ignore:
+      - plugins-deploy-api-doc.yml
+      - plugins-deploy-package.yml
+      - plugins-deploy-styles-doc.yml
+  # Accepted: these workflows need pull_request_target so base-context
+  # permissions/secrets are available for pull requests from forks. None
+  # checks out or runs PR code; they only read event payload data and call
+  # the API. prs-gate.yml also comments on and closes pull requests.
+  # prs-checks.yml and commit-checker.yml use it so fork runs do not wait for
+  # approval on every label or milestone change; commit-checker.yml fetches
+  # the PR commits only to read their messages with the base branch scripts.
+  dangerous-triggers:
+    ignore:
+      - commit-checker.yml
+      - prs-gate.yml
+      - prs-checks.yml
+      - issues-close-on-merge.yml
+      - tests-dispatch.yml
+  # Style nudge towards the `$/...` syntax; not worth enforcing.
+  self-repository:
+    disable: true
+  # Accepted: penpotapp/devenv is our own image, built and pushed by
+  # build-docker-devenv.yml, so the floating tag is intentional.
+  unpinned-images:
+    ignore:
+      - plugins-deploy-package.yml
+      - tests-backend.yml
+      - tests-common.yml
+      - tests-e2e.yml
+      - tests-exporter.yml
+      - tests-frontend.yml
+      - tests-library.yml
+      - tests-mcp.yml
+      - tests-plugins.yml
+      - tests-wasm.yml

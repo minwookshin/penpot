@@ -31,8 +31,19 @@
 
 (mf/defc options*
   [{:keys [shape libraries file-id page-id]}]
-  (let [id     (dm/get-prop shape :id)
-        type   (dm/get-prop shape :type)
+  (let [id      (dm/get-prop shape :id)
+        type    (dm/get-prop shape :type)
+        edition (mf/deref refs/selected-edition)
+        ;; While editing auto-grow text, committed selrect lags (finalize-only
+        ;; geometry). Patch display size from live WASM so Design W/H match the
+        ;; viewport outline without writing to the store.
+        shape
+        (cond-> shape
+          (and (= id edition)
+               (not= :fixed (:grow-type shape))
+               (features/active-feature? @st/state "render-wasm/v1"))
+          (dwt/shape-with-live-text-dimensions))
+
         ids    (mf/with-memo [id] [id])
         shapes (mf/with-memo [shape] [shape])
 
@@ -92,36 +103,22 @@
         ;; stays stable when feature flags change at runtime (e.g. switching
         ;; renderer while editing a text). The selection happens afterwards.
         wasm-editor-styles-map (mf/deref refs/workspace-wasm-editor-styles)
-        v2-editor-state-map    (mf/deref refs/workspace-v2-editor-state)
         v1-editor-state-map    (mf/deref refs/workspace-editor-state)
-        editor                 (mf/deref refs/workspace-editor)
 
         text-editor-wasm? (features/active-feature? @st/state "text-editor-wasm/v1")
-        text-editor-v2?   (features/active-feature? @st/state "text-editor/v2")
-
-        state-map
-        (cond
-          text-editor-wasm? wasm-editor-styles-map
-          text-editor-v2?   v2-editor-state-map
-          :else             v1-editor-state-map)
 
         editor-styles
         (when text-editor-wasm?
-          (get state-map id))
+          (get wasm-editor-styles-map id))
 
         editor-state
-        (when (not text-editor-v2?)
-          (get state-map id))
-
-        editor-instance
-        (when text-editor-v2?
-          editor)
+        (when (not text-editor-wasm?)
+          (get v1-editor-state-map id))
 
         fill-values
         (dwt/current-text-values
          {:editor-styles editor-styles
           :editor-state editor-state
-          :editor-instance editor-instance
           :shape shape
           :attrs (conj txt/text-fill-attrs :fills)})
 
@@ -135,13 +132,11 @@
          (dwt/current-paragraph-values
           {:editor-styles editor-styles
            :editor-state editor-state
-           :editor-instance editor-instance
            :shape shape
            :attrs txt/paragraph-attrs})
          (dwt/current-text-values
           {:editor-styles editor-styles
            :editor-state editor-state
-           :editor-instance editor-instance
            :shape shape
            :attrs txt/text-node-attrs}))]
 
