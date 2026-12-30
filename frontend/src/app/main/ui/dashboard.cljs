@@ -18,6 +18,7 @@
    [app.main.data.plugins :as dp]
    [app.main.data.profile :as dprof]
    [app.main.data.project :as dpj]
+   [app.main.data.team :as dtm]
    [app.main.refs :as refs]
    [app.main.router :as rt]
    [app.main.store :as st]
@@ -45,7 +46,6 @@
    [app.util.session-state :as ss]
    [app.util.storage :as storage]
    [beicon.v2.core :as rx]
-   [cuerdas.core :as str]
    [goog.events :as events]
    [okulary.core :as l]
    [rumext.v2 :as mf]))
@@ -79,7 +79,9 @@
         (and (contains? cf/flags :dashboard-templates-section)
              (:can-edit permissions))
 
-        show-deleted? (:can-edit permissions)
+        ;; Also the Personal Projects of a Viewer in an organization,
+        ;; who can delete there but not edit
+        show-deleted? (dtm/can-delete-content? permissions)
 
         section (if (and (not show-deleted?) (= section :dashboard-deleted))
                   :dashboard-recent
@@ -224,8 +226,10 @@
                     (st/emit! (ev/event {::ev/name "install-plugin" :name (:name plugin) :url plugin-url}))
                     (open-permissions-dialog plugin))
                   (st/emit! (notif/error (tr "dashboard.plugins.parse-error")))))
-              (fn [_]
-                (st/emit! (notif/error (tr "dashboard.plugins.bad-url"))))))
+              (fn [err]
+                (st/emit! (notif/error (if (= ::preg/global-not-allowed (:type (ex-data err)))
+                                         (tr "workspace.plugins.error.global-not-allowed")
+                                         (tr "dashboard.plugins.bad-url")))))))
         (binding [storage/*sync* true]
           (swap! storage/session dissoc :plugin-url))))))
 
@@ -238,13 +242,7 @@
                  (some? project-id)
                  (some? team-id))
         (if can-edit?
-          (let [valid-url?    (str/ends-with? template ".penpot")
-
-                ;; Backwards compatibility, ideally the template should be only the .penpot file name, not the full url
-                template-name (if (str/starts-with? template "http")
-                                (subs template (count cf/templates-uri))
-                                template)
-
+          (let [template-name (dd/get-template-name template)
                 template-url  (str "/github/penpot-files/" template-name)
                 on-import     #(st/emit! (dpj/fetch-files project-id)
                                          (dd/fetch-recent-files team-id)
@@ -253,7 +251,7 @@
                                          (ev/event {::ev/name "install-template-from-link-finished"
                                                     :name template-name
                                                     :url template-url}))]
-            (if valid-url?
+            (if (some? template-name)
               (st/emit!
                (ev/event {::ev/name "install-template-from-link" :name template-name :url template-url})
                (modal/show
@@ -296,6 +294,8 @@
           (st/emit! (dnt/add-team-to-organization {:team-id         (:team-id action)
                                                    :organization-id (:organization-id action)
                                                    :skip-audit?     true}))
+          :create-team-in-organization
+          (st/emit! (dtm/check-and-create-team (:team-id action)))
           nil)))))
 
 (mf/defc dashboard*

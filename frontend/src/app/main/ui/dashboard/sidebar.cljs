@@ -25,6 +25,7 @@
    [app.main.ui.components.link :refer [link*]]
    [app.main.ui.dashboard.check-updates :as dcu]
    [app.main.ui.dashboard.comments :refer [comments-icon* comments-section]]
+   [app.main.ui.dashboard.drag :as drag]
    [app.main.ui.dashboard.inline-edition :refer [inline-edition]]
    [app.main.ui.dashboard.organization-team-switch :refer [organization-team-switch*]]
    [app.main.ui.dashboard.project-menu :refer [project-menu-items*]]
@@ -37,7 +38,6 @@
    [app.main.ui.ds.foundations.assets.icon :refer [icon*] :as i]
    [app.main.ui.ds.layout.menu :refer [context-menu*]]
    [app.main.ui.hooks :refer [use-focus-timer-ref]]
-   [app.main.ui.icons :as deprecated-icon]
    [app.main.ui.nitrate.nitrate-form]
    [app.util.dom :as dom]
    [app.util.dom.dnd :as dnd]
@@ -47,18 +47,6 @@
    [cuerdas.core :as str]
    [goog.functions :as f]
    [rumext.v2 :as mf]))
-
-(def ^:private clear-search-icon
-  (deprecated-icon/icon-xref :delete-text (stl/css :clear-search-icon)))
-
-(def ^:private search-icon
-  (deprecated-icon/icon-xref :search (stl/css :search-icon)))
-
-(def ^:private pin-icon
-  (deprecated-icon/icon-xref :pin (stl/css :pin-icon)))
-
-(def ^:private exit-icon
-  (deprecated-icon/icon-xref :exit (stl/css :exit-icon)))
 
 (defn schedule-focus-by-id!
   [ref element-id]
@@ -70,10 +58,8 @@
 
 (mf/defc sidebar-project*
   {::mf/private true}
-  [{:keys [item is-selected]}]
+  [{:keys [item is-selected can-edit can-delete]}]
   (let [dstate           (mf/deref refs/dashboard-local)
-        selected-files   (:selected-files dstate)
-        selected-project (:selected-project dstate)
         edit-id          (:project-for-edit dstate)
 
         local*           (mf/use-state
@@ -89,8 +75,9 @@
         on-click
         (mf/use-fn
          (mf/deps project-id)
-         (fn []
-           (st/emit! (dcm/go-to-dashboard-files :project-id project-id))))
+         (fn [event]
+           (st/emit! (dcm/go-to-dashboard-files :project-id project-id
+                                                ::rt/new-window (kbd/mod? event)))))
 
         on-key-down
         (mf/use-fn
@@ -99,7 +86,6 @@
            (when (kbd/enter? event)
              (schedule-focus-by-id! focus-timer-ref (str project-id))
              (st/emit! (dcm/go-to-dashboard-files :project-id project-id)))))
-
 
         on-edit-open
         (mf/use-fn #(swap! local* assoc :edition? true))
@@ -115,12 +101,12 @@
 
         on-drag-enter
         (mf/use-fn
-         (mf/deps selected-project)
+         (mf/deps project-id)
          (fn [e]
            (when (dnd/has-type? e "penpot/files")
              (dom/prevent-default e)
              (when-not (dnd/from-child? e)
-               (when (not= selected-project (:id item))
+               (when (not= (get @st/state :selected-project) project-id)
                  (swap! local* assoc :dragging? true))))))
 
         on-drag-over
@@ -144,16 +130,18 @@
 
         on-drop
         (mf/use-fn
-         (mf/deps item selected-files)
-         (fn [_]
+         (mf/deps project-id can-edit on-drop-success)
+         (fn [e]
            (swap! local* assoc :dragging? false)
-           (when (not= selected-project (:id item))
-             (let [data  {:ids selected-files
-                          :project-id (:id item)}
-                   mdata {:on-success on-drop-success}]
-               (st/emit! (dd/move-files (with-meta data mdata)))))))]
+           (when (and can-edit (dnd/has-type? e "penpot/files"))
+             (when (drag/active-drag? (drag/read-token e))
+               (drag/end-drag)
+               (st/emit! (dd/move-selected-files
+                          (with-meta {:project-id project-id}
+                            {:on-success on-drop-success})))))))]
 
     [:> context-menu* {:aria-label (tr "dashboard.options")
+                       :is-disabled (not (or can-edit can-delete))
                        :trigger
                        (mf/html
                         [:li {:tab-index "0"
@@ -163,7 +151,7 @@
                                                    :dragging (:dragging? local))
                               :on-click on-click
                               :on-key-down on-key-down
-                              :on-double-click on-edit-open
+                              :on-double-click (when can-edit on-edit-open)
                               :on-drag-enter on-drag-enter
                               :on-drag-over on-drag-over
                               :on-drag-leave on-drag-leave
@@ -172,7 +160,10 @@
                            [:& inline-edition {:content (:name item)
                                                :on-end on-edit}]
                            [:span {:class (stl/css :element-title)} (:name item)])])}
-     [:> project-menu-items* {:project item :on-edit on-edit-open}]]))
+     [:> project-menu-items* {:project item
+                              :can-edit can-edit
+                              :can-delete can-delete
+                              :on-edit on-edit-open}]]))
 
 (mf/defc sidebar-search*
   {::mf/private true}
@@ -238,15 +229,19 @@
      (if (or @focused? (seq search-term))
        [:button {:class (stl/css :search-btn :clear-search-btn)
                  :tab-index "0"
-                 :aria-label "dashboard-clear-search"
+                 :aria-label (tr "dashboard.clear-search")
                  :on-click on-clear-click
                  :on-key-down handle-clear-search}
-        clear-search-icon]
+        [:> icon* {:icon-id i/delete-text
+                   :class (stl/css :search-icon)
+                   :aria-hidden true}]]
 
        [:button {:class (stl/css :search-btn)
-                 :aria-label "dashboard-search"
+                 :aria-label (tr "labels.search")
                  :on-click on-clear-click}
-        search-icon])]))
+        [:> icon* {:icon-id i/search
+                   :class (stl/css :search-icon)
+                   :aria-hidden true}]])]))
 
 (mf/defc sidebar-content*
   {::mf/private true}
@@ -297,8 +292,10 @@
         go-drafts
         (mf/use-fn
          (mf/deps team-id default-project-id)
-         (fn []
-           (st/emit! (dcm/go-to-dashboard-files :team-id team-id :project-id default-project-id))))
+         (fn [event]
+           (st/emit! (dcm/go-to-dashboard-files :team-id team-id
+                                                :project-id default-project-id
+                                                ::rt/new-window (kbd/mod? event)))))
 
         go-drafts-with-key
         (mf/use-fn
@@ -361,7 +358,6 @@
                      :keyboard-action go-drafts-with-key}
            [:span {:class (stl/css :element-title)} (tr "labels.drafts")]]]]]
 
-
        [:div {:class (stl/css :sidebar-content-section)}
         [:div {:class (stl/css :sidebar-section-title)}
          (tr "labels.sources")]
@@ -381,7 +377,6 @@
                      :keyboard-action go-libs-with-key}
            [:span {:class (stl/css :element-title)} (tr "labels.shared-libraries")]]]]]
 
-
        [:div {:class (stl/css :sidebar-content-section)
               :data-testid "pinned-projects"}
         [:div {:class (stl/css :sidebar-section-title)}
@@ -394,9 +389,13 @@
                :key (dm/str (:id item))
                :id (:id item)
                :team-id (:id team)
-               :is-selected (= (:id item) (:id project))}])]
+               :is-selected (= (:id item) (:id project))
+               :can-edit (-> team :permissions :can-edit)
+               :can-delete (dtm/can-delete-content? (:permissions team))}])]
           [:div {:class (stl/css :sidebar-empty-placeholder)}
-           pin-icon
+           [:> icon* {:icon-id i/pin
+                      :size "s"
+                      :class (stl/css :pin-icon)}]
            [:span {:class (stl/css :empty-text)} (tr "dashboard.no-projects-placeholder")]])]]
       [:div {:class (stl/css-case :separator true :overflow-separator overflow?)}]]]))
 
@@ -663,13 +662,12 @@
     [:*
      (if (contains? cf/flags :admin-console)
        [:*
-        [:> nitrate-sidebar* {:profile profile :teams teams}]
+        [:> nitrate-sidebar* {:profile profile :teams teams :team team}]
         [:> nitrate-current-plan* {:profile profile}]]
        (when (contains? cf/flags :subscriptions)
          (if (show-subscription-dashboard-banner? profile)
            [:> dashboard-cta* {:profile profile}]
            [:> subscription-sidebar* {:profile profile}])))
-
 
      (when (and team profile)
        [:& comments-section
@@ -700,7 +698,6 @@
         (tr "labels.your-account")]
 
        [:li {:class (stl/css :profile-separator)}]
-
 
        [:> dropdown-menu-item* {:class (stl/css-case :profile-dropdown-item true)
                                 :on-click    on-menu-click
@@ -746,7 +743,8 @@
        [:> dropdown-menu-item* {:class (stl/css :profile-dropdown-item :item-with-icon)
                                 :on-click handle-logout-click
                                 :data-testid "logout-profile-opt"}
-        exit-icon
+        [:> icon* {:icon-id i/exit
+                   :class (stl/css :exit-icon)}]
         (tr "labels.logout")]]
 
       (when (and team profile)

@@ -39,6 +39,21 @@
   [s]
   (u/query-string->map s))
 
+#?(:clj
+   (defn raw-query
+     "Return the raw query component of `s` when `s` is a valid absolute URI
+      with a scheme and a query, or nil otherwise. The host is not required.
+      The query keeps its original encoding."
+     [s]
+     (when (string? s)
+       (try
+         (let [uri   (java.net.URI. s)
+               query (.getRawQuery uri)]
+           (when (and (.isAbsolute uri)
+                      (not (str/blank? query)))
+             query))
+         (catch Exception _ nil)))))
+
 (defn default-encode-value
   [v]
   (if (keyword? v) (name v) v))
@@ -67,35 +82,22 @@
               path
               (str path "/")))))
 
-(defn- update-query-params
-  "Apply `f` to the query-params map of `url`, returning the updated URL string.
-  Handles both plain query strings and fragment-based (hash) URLs."
-  [url f]
-  (let [transform (fn [parsed]
-                    (update parsed :query
-                            (fn [q]
-                              (-> (query-string->map (or q ""))
-                                  f
-                                  map->query-string))))
-        parsed    (uri url)
-        fragment  (:fragment parsed)]
-    (if (str/blank? fragment)
-      (str (transform parsed))
-      (-> parsed
-          (assoc :fragment (str (transform (parse fragment))))
-          str))))
-
-(defn append-query-param
-  "Return a new URL string with the given query parameter added or replaced.
-  Handles both plain query strings and fragment-based (hash) URLs."
+(defn add-query-param
+  "Add or replace a parameter in the HTTP query, preserving the fragment.
+  String and keyword keys identify the same parameter (e.g. \"q\" and :q).
+  Returns a URI, or nil when the URL is nil. A nil value removes the parameter."
   [url key value]
-  (update-query-params url #(assoc % key value)))
+  (let [key (if (string? key) (keyword key) key)]
+    (some-> (uri url)
+            (update :query #(-> (query-string->map (or % ""))
+                                (assoc key value)
+                                map->query-string)))))
 
 (defn remove-query-param
-  "Return a new URL string with the given query parameter removed.
-  Handles both plain query strings and fragment-based (hash) URLs."
+  "Remove a parameter from the HTTP query, preserving the fragment.
+  Returns a URI, or nil when the URL is nil."
   [url key]
-  (update-query-params url #(dissoc % key)))
+  (add-query-param url key nil))
 
 #?(:clj
    (defmethod print-method lambdaisland.uri.URI [^URI this ^java.io.Writer writer]

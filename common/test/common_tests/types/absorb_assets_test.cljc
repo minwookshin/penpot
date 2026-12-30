@@ -7,6 +7,10 @@
 (ns common-tests.types.absorb-assets-test
   (:require
    [app.common.data :as d]
+   [app.common.files.changes-builder :as pcb]
+   [app.common.files.validate :as cfv]
+   [app.common.logic.libraries :as cll]
+   [app.common.logic.shapes :as cls]
    [app.common.test-helpers.components :as thc]
    [app.common.test-helpers.compositions :as tho]
    [app.common.test-helpers.files :as thf]
@@ -56,6 +60,91 @@
     (t/is (ctk/instance-of? copy-root' (:id file') (:id component')))
     (t/is (ctk/is-main-of? main-root' copy-root'))
     (t/is (ctk/main-instance-of? (:id main-root') (:id (second pages')) component'))))
+
+(t/deftest absorb-components-used-in-deleted-components
+  ;; A deleted component keeps its shapes in `:objects`, to be able to
+  ;; restore it and to resolve its remaining copies. When those shapes
+  ;; use library components, they must also be remapped to the local
+  ;; file, or they will not match the copies in the pages.
+  (let [;; Setup
+        library (-> (thf/sample-file :library :is-shared true)
+                    (tho/add-simple-component :icon :icon-main :icon-rect))
+
+        file    (-> (thf/sample-file :file)
+                    (tho/add-frame :card-main :name "Card")
+                    (thc/instantiate-component :icon :card-icon
+                                               :library library
+                                               :parent-label :card-main)
+                    (thc/make-component :card :card-main)
+                    (thc/instantiate-component :card :card-copy))
+
+        page    (thf/current-page file)
+        changes (-> (pcb/empty-changes nil (:id page))
+                    (cls/generate-delete-shapes file page (:objects page)
+                                                #{(thi/id :card-main)} {})
+                    (second))
+        file    (thf/apply-changes file changes :validate? false)
+        errors  (cfv/validate-file file {(:id library) library})
+
+        ;; Action
+        file'   (ctf/update-file-data
+                 file
+                 #(ctf/absorb-assets % (:data library)))
+
+        ;; Get
+        data'          (ctf/file-data file')
+        card'          (ctkl/get-deleted-component data' (thi/id :card))
+        shapes'        (concat (mapcat (comp vals :objects) (ctpl/pages-seq data'))
+                               (mapcat (comp vals :objects) (vals (:components data'))))
+        library-refs'  (filter #(= (thi/id :library) (:component-file %)) shapes')
+        errors'        (cfv/validate-file file' {})]
+
+    ;; Check
+    (t/is (nil? errors) "the file is valid before absorbing the library")
+    (t/is (some? (:objects card')) "the deleted component keeps its shapes")
+    (t/is (empty? library-refs') "no shape points to the library")
+    (t/is (nil? errors'))))
+(t/deftest absorb-nested-components
+  ;; component2's main nests a copy of component1, and has an annotation;
+  ;; the file has a copy of component2
+  (let [library       (-> (thf/sample-file :library :is-shared true)
+                          (tho/add-nested-component :component1 :main1-root :main1-child
+                                                    :component2 :main2-root :nested-head)
+                          (ths/update-shape :nested-head :opacity 0.5)
+                          (as-> library
+                                (ths/update-shape-by-id
+                                 library (first (:shapes (ths/get-shape library :nested-head)))
+                                 :fills (ths/sample-fills-color :fill-color "#FF0000")))
+                          (thc/update-component :component2 :annotation "Note"))
+        file          (-> (thf/sample-file :file)
+                          (thc/instantiate-component :component2 :copy2-root :library library
+                                                     :children-labels [:copy-nested-head]))
+        file'         (ctf/update-file-data file #(ctf/absorb-assets % (:data library)))
+        data'         (ctf/file-data file')
+        page'         (second (ctpl/pages-seq data'))
+        nested'       (get-in page' [:objects (thi/id :nested-head)])
+        child-id      (first (:shapes nested'))
+        synced        (thf/apply-changes
+                       file'
+                       (:changes (cll/generate-sync-components-cascade
+                                  (pcb/empty-changes) (:id file') #{(thi/id :component1)}
+                                  {(:id file') file'} (:id file'))))
+        nested-synced (get-in synced [:data :pages-index (:id page') :objects (thi/id :nested-head)])]
+    (thf/validate-file! file')
+    (t/is (= 2 (count (ctkl/components-seq data'))))
+    (t/testing "the nested copy in the absorbed main keeps its link"
+      (t/is (= (thi/id :main1-root) (:shape-ref nested')))
+      (t/is (= (:id file') (:component-file nested'))))
+    (t/testing "nested overrides survive absorption and a later sync"
+      (t/is (= #{:layer-effects-group} (:touched nested')))
+      (t/is (= 0.5 (:opacity nested-synced)))
+      (t/is (= #{:layer-effects-group} (:touched nested-synced))))
+    (t/testing "the nested descendant keeps its fill override"
+      (let [child (get-in synced [:data :pages-index (:id page') :objects child-id])]
+        (t/is (= "#FF0000" (-> child :fills first :fill-color)))
+        (t/is (= #{:fill-group} (:touched child)))))
+    (t/testing "the component keeps its annotation"
+      (t/is (= "Note" (:annotation (ctkl/get-component data' (thi/id :component2))))))))
 
 (t/deftest absorb-colors
   (let [;; Setup

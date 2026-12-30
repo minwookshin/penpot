@@ -7,17 +7,36 @@
 (ns frontend-tests.data.workspace-texts-test
   (:require
    [app.common.geom.rect :as grc]
+   [app.common.test-helpers.components :as cthc]
+   [app.common.test-helpers.compositions :as ctho]
    [app.common.test-helpers.files :as cthf]
+   [app.common.test-helpers.ids-map :as cthi]
    [app.common.test-helpers.shapes :as cths]
+   [app.common.test-helpers.texts :as cthtx]
+   [app.common.transit :as transit]
    [app.common.types.modifiers :as ctm]
    [app.common.types.shape :as cts]
+   [app.common.types.shape.text :as ctst]
    [app.common.types.text :as txt]
    [app.common.uuid :as uuid]
    [app.main.data.workspace.texts :as dwt]
    [app.main.data.workspace.texts-events :as dwte]
    [app.main.ui.workspace.shapes.text.viewport-texts-html :as vth]
+   [app.render-wasm.api :as wasm.api]
+   [app.util.text-editor :as ted]
+   [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
-   [frontend-tests.helpers.state :as ths]))
+   [cuerdas.core :as str]
+   [frontend-tests.helpers.state :as ths]
+   [frontend-tests.helpers.wasm :as thw]
+   [potok.v2.core :as ptk]))
+
+(t/use-fixtures :each
+  {:before (fn []
+             (cthi/reset-idmap!)
+             (thw/setup-wasm-mocks!))
+   :after  (fn []
+             (thw/teardown-wasm-mocks!))})
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -297,6 +316,108 @@
 ;; schema check runs.
 ;; ---------------------------------------------------------------------------
 
+;; Scenario: the text editor saves its content after its shape is gone (a
+;; rollback removed it while it was being edited). Proves: nothing is
+;; committed for a shape that no longer exists.
+(t/deftest updating-the-content-of-a-removed-text-commits-nothing
+  (let [state  (-> @(ths/setup-store (cthf/sample-file :file1))
+                   (assoc :features #{}))
+        event  (dwt/update-text-shape-content (uuid/next) (txt/change-text nil "hello")
+                                              :finalize? true)
+        events (atom [])]
+    (rx/subs! #(swap! events conj %) (ptk/watch event state (rx/subject)))
+    (t/is (not-any? #(and (ptk/event? %)
+                          (= :app.main.data.workspace.shapes/update-shapes (ptk/type %)))
+                    @events))))
+
+;; Scenario: finalize an auto-grow text edit on a component copy under
+;; render-wasm/v1. Proves: content is committed and the auto-resize does
+;; not mark :geometry-group (so later main font-size sync can still size
+;; the box). See #12721.
+(t/deftest finalize-auto-grow-copy-skips-geometry-touched
+  (t/async
+    done
+    (let [file   (-> (cthf/sample-file :file1)
+                     (ctho/add-frame-with-text :main-root :main-child "hello world")
+                     (cthc/make-component :component1 :main-root)
+                     (cthc/instantiate-component :component1 :copy-root
+                                                 {:children-labels [:copy-child]}))
+          copy   (cths/get-shape file :copy-child)
+          copy-id (:id copy)
+          store  (ths/setup-store file)
+          mid    (txt/change-text (:content copy) "typing")
+          final  (txt/change-text (:content copy) "changed")
+          ;; Non-finalize first so session geom is stored; otherwise finalize
+          ;; is treated as a no-op and skips the geometry commit path.
+          events [(dwt/update-text-shape-content copy-id mid :finalize? false)
+                  (dwt/update-text-shape-content copy-id final :finalize? true)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [file'  (ths/get-file-from-state new-state)
+               copy'  (cths/get-shape file' :copy-child)
+               text'  (get-in copy' [:content :children 0 :children 0 :children 0 :text])]
+           (t/is (= "changed" text')
+                 "finalize must commit the edited content")
+           (t/is (not (contains? (:touched copy') :geometry-group))
+                 "auto-grow finalize must not mark :geometry-group on a component copy")))))))
+
+(defn- restyle-events
+  "The events `update-text-with-function` emits for the text `text1` when the
+   editor's selection restyle returns `result`."
+  [result]
+  (let [file   (-> (cthf/sample-file :file1)
+                   (cths/add-sample-shape :text1 :type :text :x 0 :y 0))
+        id     (:id (cths/get-shape file :text1))
+        state  (-> @(ths/setup-store file)
+                   (assoc :features #{"text-editor-wasm/v1"}))
+        events (atom [])
+        orig   wasm.api/apply-styles-to-selection]
+    (set! wasm.api/apply-styles-to-selection (constantly (some-> result (update :shape-id #(or % id)))))
+    (try
+      (rx/subs! #(swap! events conj %)
+                (ptk/watch (dwt/update-text-with-function id #(assoc % :fills [{:fill-color "#ff0000"}]))
+                           state (rx/subject)))
+      (finally
+        (set! wasm.api/apply-styles-to-selection orig)))
+    (map ptk/type @events)))
+
+;; Scenario: a fill is set on letters selected in the WASM text editor.
+;; Proves: only the selection's restyle is committed, not the whole text in the
+;; new fill first (that state would sync to copies that own their letters).
+(t/deftest restyling-a-selection-in-the-editor-commits-only-the-selection
+  (let [types (restyle-events {:content (txt/change-text nil "hello") :fills []})]
+    (t/is (not-any? #{:app.main.data.workspace.shapes/update-shapes} types))
+    (t/is (some #{::dwt/update-text-shape-content} types))))
+
+;; Scenario: a fill is set with no letters selected in the editor.
+;; Proves: the whole text takes it.
+(t/deftest restyling-without-a-selection-restyles-the-whole-text
+  (let [types (restyle-events nil)]
+    (t/is (some #{:app.main.data.workspace.shapes/update-shapes} types))
+    (t/is (not-any? #{::dwt/update-text-shape-content} types))))
+
+;; Scenario: a new text is left without typing anything, so it is deleted.
+;; Proves: its editor state goes with it, so the workspace is no longer seen as
+;; editing a text (tokens can be applied again).
+(t/deftest leaving-an-empty-text-clears-its-editor-state
+  (let [file   (-> (cthf/sample-file :file1)
+                   (cths/add-sample-shape :text1 :type :text :x 0 :y 0))
+        id     (:id (cths/get-shape file :text1))
+        state  (-> @(ths/setup-store file)
+                   (assoc-in [:workspace-editor-state id] (ted/create-editor-state)))
+        events (atom [])]
+    (rx/subs! #(swap! events conj %)
+              (ptk/watch (dwt/finalize-editor-state id true) state (rx/subject)))
+    (let [state' (reduce (fn [state event]
+                           (if (satisfies? ptk/UpdateEvent event)
+                             (ptk/update event state)
+                             state))
+                         state
+                         @events)]
+      (t/is (empty? (:workspace-editor-state state'))))))
+
 (t/deftest add-typography-normalises-float-line-height
   (t/async
     done
@@ -380,12 +501,80 @@
                  "float letter-spacing is normalised to 2-decimal string")))))))
 
 ;; ---------------------------------------------------------------------------
+;; Tests: add-typography must not create an asset from a deleted font
+;;
+;; A text shape can keep referencing a font-id that is no longer installed
+;; (the font was removed, or belongs to an unavailable library). Creating a
+;; typography from it would bake that broken font-id into a brand-new asset.
+;; ---------------------------------------------------------------------------
+
+(t/deftest add-typography-skips-shape-with-deleted-font
+  (t/async
+    done
+    (let [content   (txt/change-text nil "hello" :font-id "deleted-font-id")
+          file      (-> (cthf/sample-file :file1)
+                        (cths/add-sample-shape :text1
+                                               :type    :text
+                                               :x 0 :y 0
+                                               :content content))
+          shape-id  (:id (cths/get-shape file :text1))
+          file-id   (:id file)
+          store     (ths/setup-store file)
+          events    [(fn [state] (assoc-in state [:workspace-local :selected] #{shape-id}))
+                     (dwte/add-typography file-id)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [file'        (ths/get-file-from-state new-state)
+               typographies (vals (get-in file' [:data :typographies]))
+               shape'       (cths/get-shape file' :text1)]
+           (t/is (= 0 (count typographies))
+                 "no typography was added for a shape with a deleted font")
+           (t/is (nil? (:typography-ref-id shape'))
+                 "the shape was not linked to a typography")))))))
+
+;; ---------------------------------------------------------------------------
+;; Tests: add-typography must not create an asset from two or more selected texts
+;;
+;; Deriving a typography from a specific text only makes sense for a single
+;; shape; with several texts selected there is no one style to capture.
+;; ---------------------------------------------------------------------------
+
+(t/deftest add-typography-skips-multiple-selected-texts
+  (t/async
+    done
+    (let [file      (-> (cthf/sample-file :file1)
+                        (cths/add-sample-shape :text1
+                                               :type    :text
+                                               :x 0 :y 0
+                                               :content (txt/change-text nil "hello"))
+                        (cths/add-sample-shape :text2
+                                               :type    :text
+                                               :x 0 :y 100
+                                               :content (txt/change-text nil "world")))
+          shape-id-1 (:id (cths/get-shape file :text1))
+          shape-id-2 (:id (cths/get-shape file :text2))
+          file-id   (:id file)
+          store     (ths/setup-store file)
+          events    [(fn [state] (assoc-in state [:workspace-local :selected] #{shape-id-1 shape-id-2}))
+                     (dwte/add-typography file-id)]]
+
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [file'        (ths/get-file-from-state new-state)
+               typographies (vals (get-in file' [:data :typographies]))]
+           (t/is (= 0 (count typographies))
+                 "no typography was added when two texts are selected")))))))
+
+;; ---------------------------------------------------------------------------
 ;; Tests: save-default-font must not persist typography refs into the global default font
 ;;
 ;; Root cause of #10925: typography assets are file-specific references, but
 ;; save-default-font used to write :typography-ref-id / :typography-ref-file into the
 ;; session-global [:workspace-global :default-font]. That state survives a file
-;; switch, and v2-default-text-content bakes it into brand-new text shapes in
+;; switch, and default-text-content bakes it into brand-new text shapes in
 ;; the other file, so they got a non-existent typography asset instead of the
 ;; default Penpot font. save-default-font now strips those two keys.
 ;; ---------------------------------------------------------------------------
@@ -496,6 +685,14 @@
       (t/is (pos? (count (:children fixed))))
       (t/is (= "center" (:vertical-align fixed))))))
 
+(t/deftest ensure-valid-text-content-empty-paragraph-set-repaired
+  (t/testing "paragraph-set with no paragraphs is repaired to canonical tree"
+    (let [broken {:type     "root"
+                  :children [{:type "paragraph-set" :children []}]}
+          fixed  (dwt/ensure-valid-text-content broken)]
+      (t/is (= "paragraph" (get-in fixed [:children 0 :children 0 :type])))
+      (t/is (= "" (get-in fixed [:children 0 :children 0 :children 0 :text]))))))
+
 (t/deftest ensure-valid-text-content-healthy-tree-unchanged
   (t/testing "a well-formed content is returned unchanged"
     (let [healthy {:type "root"
@@ -513,3 +710,231 @@
   (t/testing "a non-root content (e.g. paragraph) is left alone"
     (let [node {:type "paragraph" :children []}]
       (t/is (= node (dwt/ensure-valid-text-content node))))))
+
+;; ---------------------------------------------------------------------------
+;; Tests: editor-shape-content (legacy editor commit)
+;; ---------------------------------------------------------------------------
+
+(t/deftest editor-shape-content-drops-nil-paragraph-attrs
+  (t/testing "a nil :text-decoration left in the paragraph data is dropped"
+    (let [exported {:type "root"
+                    :children [{:type "paragraph-set"
+                                :children [{:type "paragraph"
+                                            :key "1gt0a"
+                                            :font-family "sourcesanspro"
+                                            :text-decoration nil
+                                            :typography-ref-id nil
+                                            :children [{:text "hello"
+                                                        :font-family "sourcesanspro"}]}]}]}
+          shape    {:content {:type "root" :vertical-align "center" :children []}}
+          content  (dwt/editor-shape-content exported shape)
+          para     (get-in content [:children 0 :children 0])]
+      (t/is (ctst/valid-content? content))
+      (t/is (not (contains? para :text-decoration)))
+      (t/is (= "sourcesanspro" (:font-family para)))
+      (t/is (= "center" (:vertical-align content))))))
+
+;; ---------------------------------------------------------------------------
+;; Tests: merge-live-text-dimensions (Design tab / edition outline)
+;; ---------------------------------------------------------------------------
+
+(t/deftest merge-live-text-dimensions-auto-width-uses-live-axes
+  (t/testing "auto-width takes live width and height"
+    (let [selrect {:width 0.01 :height 0.01}
+          live    {:width 70 :height 17}
+          result  (dwt/merge-live-text-dimensions {:grow-type :auto-width} selrect live)]
+      (t/is (= 70 (:width result)))
+      (t/is (= 17 (:height result))))))
+
+(t/deftest merge-live-text-dimensions-auto-height-keeps-width
+  (t/testing "auto-height keeps selrect width and takes live height"
+    (let [selrect {:width 300 :height 40}
+          live    {:width 120 :height 80}
+          result  (dwt/merge-live-text-dimensions {:grow-type :auto-height} selrect live)]
+      (t/is (= 300 (:width result)))
+      (t/is (= 80 (:height result))))))
+
+(t/deftest merge-live-text-dimensions-fixed-keeps-selrect
+  (t/testing "fixed keeps both selrect axes"
+    (let [selrect {:width 300 :height 60}
+          live    {:width 90 :height 20}
+          result  (dwt/merge-live-text-dimensions {:grow-type :fixed} selrect live)]
+      (t/is (= 300 (:width result)))
+      (t/is (= 60 (:height result))))))
+
+(t/deftest merge-live-text-dimensions-keeps-fill-axes
+  (t/testing "auto-width keeps the selrect size on the axes its layout fills"
+    (let [selrect {:width 268 :height 300}
+          live    {:width 70 :height 17}]
+      (t/is (= {:width 268 :height 17}
+               (dwt/merge-live-text-dimensions
+                {:grow-type :auto-width :layout-item-h-sizing :fill}
+                selrect live)))
+      (t/is (= {:width 70 :height 300}
+               (dwt/merge-live-text-dimensions
+                {:grow-type :auto-width :layout-item-v-sizing :fill}
+                selrect live)))))
+  (t/testing "auto-height keeps the selrect height its layout fills"
+    (let [selrect {:width 268 :height 300}
+          live    {:width 120 :height 80}]
+      (t/is (= {:width 268 :height 300}
+               (dwt/merge-live-text-dimensions
+                {:grow-type :auto-height :layout-item-v-sizing :fill}
+                selrect live))))))
+
+(t/deftest merge-live-text-dimensions-nil-live-falls-back
+  (t/testing "nil live map falls back to selrect"
+    (let [selrect {:width 50 :height 25}
+          result  (dwt/merge-live-text-dimensions {:grow-type :auto-width} selrect nil)]
+      (t/is (= 50 (:width result)))
+      (t/is (= 25 (:height result)))))
+  (t/testing "nil live axes fall back per axis"
+    (let [selrect {:width 50 :height 25}
+          result  (dwt/merge-live-text-dimensions {:grow-type :auto-width} selrect {:width nil :height nil})]
+      (t/is (= 50 (:width result)))
+      (t/is (= 25 (:height result)))))
+  (t/testing "non-positive live axes do not wipe selrect"
+    (let [selrect {:width 50 :height 25}
+          result  (dwt/merge-live-text-dimensions {:grow-type :auto-width} selrect {:width 0 :height 0})]
+      (t/is (= 50 (:width result)))
+      (t/is (= 25 (:height result))))))
+
+;; ---------------------------------------------------------------------------
+;; copied-shapes->payload
+;; ---------------------------------------------------------------------------
+
+(defn- copied-text
+  [id y & spans]
+  {:id id
+   :type :text
+   :x 0
+   :y y
+   :content {:type "root"
+             :children [{:type "paragraph-set"
+                         :children [{:type "paragraph"
+                                     :children (mapv #(hash-map :text %) spans)}]}]}})
+
+(t/deftest copied-shapes-payload-joins-text-geometry
+  (let [top-id    (uuid/next)
+        bottom-id (uuid/next)
+        origin    {:x 4 :y 2 :box {:width 100 :height 20}}
+        data      {:file-id   (uuid/next)
+                   :selected  #{bottom-id top-id}
+                   :objects   {top-id    (copied-text top-id 0 "a" "b")
+                               bottom-id (copied-text bottom-id 50 "c")}}]
+    (t/testing "the origins follow the joined paragraphs, nil for texts without geometry"
+      (t/is (= {:origins [[nil nil] [origin]]}
+               (:geometry (#'dwt/copied-shapes->payload
+                           (assoc data :text-geometry {bottom-id {:origins [[origin]]}}))))))
+    (t/testing "a copy without geometry gives a payload without it"
+      (t/is (not (contains? (#'dwt/copied-shapes->payload data) :geometry))))))
+
+;; ---------------------------------------------------------------------------
+;; unformatted-text
+;; ---------------------------------------------------------------------------
+
+(defn- copied-shapes-text
+  "Clipboard text of a canvas copy of `shapes`, all selected."
+  [& shapes]
+  (transit/encode-str {:type     :copied-shapes
+                       :file-id  (uuid/next)
+                       :selected (into #{} (map :id) shapes)
+                       :objects  (into {} (map (juxt :id identity)) shapes)}
+                      {:type :json-verbose}))
+
+(t/deftest unformatted-text-keeps-plain-text
+  (t/is (= "Hello\nworld" (dwt/unformatted-text "Hello\nworld"))))
+
+(t/deftest unformatted-text-takes-the-words-of-copied-texts
+  (let [top    (copied-text (uuid/next) 0 "Hel" "lo")
+        bottom (copied-text (uuid/next) 50 "world")]
+    (t/is (= "Hello\nworld" (dwt/unformatted-text (copied-shapes-text bottom top))))))
+
+(t/deftest unformatted-text-is-nil-for-copied-shapes-without-texts
+  (let [text (copied-shapes-text {:id (uuid/next) :type :rect :x 0 :y 0})]
+    (t/is (nil? (dwt/unformatted-text text)))))
+
+(t/deftest paste-without-formatting-ignores-copied-shapes-without-texts
+  (let [text (copied-shapes-text {:id (uuid/next) :type :rect :x 0 :y 0})]
+    (t/is (nil? (#'dwt/clipboard->paste {} nil text true)))))
+
+(t/deftest unformatted-text-keeps-invalid-json
+  (t/is (= "{not json" (dwt/unformatted-text "{not json"))))
+
+;; ---------------------------------------------------------------------------
+;; same-styled-text?
+;; ---------------------------------------------------------------------------
+
+(defn- text-content
+  "Text content of one paragraph holding `runs`, each a map with `:text`
+  and its styles."
+  [& runs]
+  {:type "root"
+   :children [{:type "paragraph-set"
+               :children [{:type "paragraph"
+                           :key (str (uuid/next))
+                           :children (mapv #(assoc % :key (str (uuid/next))) runs)}]}]})
+
+(t/deftest same-styled-text-ignores-node-keys-and-nil-styles
+  (t/is (dwt/same-styled-text? (text-content {:text "Hello" :font-weight "400"})
+                               (text-content {:text "Hello" :font-weight "400" :font-style nil}))))
+
+(t/deftest same-styled-text-sees-a-style-change-on-the-same-text
+  (t/is (not (dwt/same-styled-text? (text-content {:text "Hello" :font-weight "400"})
+                                    (text-content {:text "Hello" :font-weight "700"})))))
+
+(t/deftest same-styled-text-sees-a-text-change
+  (t/is (not (dwt/same-styled-text? (text-content {:text "Hello" :font-weight "400"})
+                                    (text-content {:text "Hello!" :font-weight "400"})))))
+
+(defn- ^:async edit-text-named
+  "The name of a text with `name` and the paragraphs of `text` after the
+   editor commits \"changed\", asking to rename it after its text."
+  [name text]
+  (let [file    (-> (cthf/sample-file :file1)
+                    (ctho/add-frame-with-text :frame :text "hello world"
+                                              :child-params {:name name})
+                    (cths/update-shape :text :content
+                                       (cthtx/content (mapv (fn [line] [[line]]) (str/lines text)))))
+        id      (:id (cths/get-shape file :text))
+        content (txt/change-text (:content (cths/get-shape file :text)) "changed")
+        state   (await (ths/run-store-promise
+                        (ths/setup-store file)
+                        [(dwt/update-text-shape-content id content :update-name? true :name "changed")
+                         (dwt/update-text-shape-content id content :update-name? true :name "changed"
+                                                        :finalize? true)]))]
+    (:name (cths/get-shape (ths/get-file-from-state state) :text))))
+
+;; Scenario: the editor commits new text in a text named after its old
+;; text. Proves: the name follows the text.
+(t/deftest ^:async editing-a-text-named-after-its-text-renames-it
+  (t/is (= "changed" (await (edit-text-named "hello world" "hello world")))))
+
+;; Scenario: the editor commits new text in a text of two paragraphs whose
+;; name has the line break as it is. Proves: that name follows the text too.
+(t/deftest ^:async editing-a-text-named-with-line-breaks-renames-it
+  (doseq [name ["hello\nworld" "hello world"]]
+    (t/is (= "changed" (await (edit-text-named name "hello\nworld"))))))
+
+;; Scenario: the editor commits new text in a text the user named. Proves:
+;; the text keeps its name.
+(t/deftest ^:async editing-a-text-with-its-own-name-keeps-it
+  (t/is (= "Message" (await (edit-text-named "Message" "hello world")))))
+
+;; Scenario: a text with two paragraphs that no range write has decorated
+;; yet. Proves: the letters of the second paragraph count from the start
+;; of the text, so a range write there finds them.
+(t/deftest range-info-counts-a-second-paragraph-from-the-text-start
+  (let [content (txt/change-text (:content (cths/sample-shape :text :type :text)) "Hello\nworld")
+        spans   (txt/node-seq txt/is-text-node? (dwt/decorate-range-info content))]
+    (t/is (= [[0 5] [6 11]] (mapv (comp (juxt :start :end) meta) spans)))))
+
+(t/deftest a-range-write-reaches-the-second-paragraph-of-a-new-text
+  (let [content (txt/change-text (:content (cths/sample-shape :text :type :text)) "Hello\nworld")
+        written (-> (dwt/decorate-range-info content)
+                    (dwt/split-content-at 6)
+                    (dwt/split-content-at 10)
+                    (dwt/update-content-range 6 10 {:font-size "20"}))]
+    (t/is (= [["Hello" "14"] ["worl" "20"] ["d" "14"]]
+             (->> (txt/node-seq txt/is-text-node? written)
+                  (mapv (juxt :text :font-size)))))))

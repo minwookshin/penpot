@@ -7,8 +7,73 @@
 (ns backend-tests.auth-ldap-test
   (:require
    [app.auth.ldap :as ldap-auth]
+   [app.common.time :as ct]
+   [app.config :as cf]
+   [app.rpc.commands.ldap :as ldap-rpc]
+   [app.tokens :as tokens]
+   [backend-tests.helpers :as th]
    [clj-ldap.client :as ldap]
-   [clojure.test :as t]))
+   [clojure.test :as t]
+   [mockery.core :refer [with-mocks]]))
+
+(t/use-fixtures :once th/state-init)
+(t/use-fixtures :each th/database-reset)
+
+;; --- login-with-ldap: the invitation branch returns the whole profile
+
+(defn- mock-authenticate
+  [email fullname]
+  (fn [_cfg _params]
+    {:email email :fullname fullname :backend "ldap"}))
+
+(t/deftest login-with-ldap-invitation-returns-full-profile
+  (t/testing "the invitation branch returns the profile, not only the token"
+    (let [email  "ldap-invitation@example.com"
+          system (assoc th/*system* ::ldap-auth/provider {:host "localhost"})
+          token  (tokens/generate system {:iss :team-invitation
+                                          :exp (ct/in-future {:hours 1})})]
+      (with-redefs [ldap-auth/authenticate (mock-authenticate email "Invited Person")]
+        (let [result (ldap-rpc/sm$login-with-ldap
+                      system
+                      {:email email
+                       :password "secret"
+                       :invitation-token token})]
+          (t/is (uuid? (:id result)))
+          (t/is (= email (:email result)))
+          (t/is (= "ldap" (:auth-backend result)))
+          (t/is (string? (:invitation-token result)))
+          (t/is (not= token (:invitation-token result))))))))
+
+(t/deftest login-with-ldap-without-invitation-returns-profile
+  (t/testing "the regular branch keeps returning the profile without a token"
+    (let [email  "ldap-plain@example.com"
+          system (assoc th/*system* ::ldap-auth/provider {:host "localhost"})]
+      (with-redefs [ldap-auth/authenticate (mock-authenticate email "Plain Person")]
+        (let [result (ldap-rpc/sm$login-with-ldap system {:email email
+                                                          :password "secret"})]
+          (t/is (uuid? (:id result)))
+          (t/is (= email (:email result)))
+          (t/is (= "ldap" (:auth-backend result)))
+          (t/is (nil? (:invitation-token result))))))))
+
+(t/deftest ldap-registration-emits-default-team-once
+  (with-mocks [audit-mock {:target 'app.loggers.audit/submit :return nil}]
+    (th/with-audit-config (conj cf/flags :nexus)
+      (let [email  "ldap-audit@example.com"
+            system (assoc th/*system* ::ldap-auth/provider {:host "localhost"})]
+        (with-redefs [ldap-auth/authenticate (mock-authenticate email "LDAP Person")]
+          (let [params {:email email :password "secret"}
+                result (ldap-rpc/sm$login-with-ldap system params)
+                _      (ldap-rpc/sm$login-with-ldap system params)
+                events (->> (:call-args-list @audit-mock)
+                            (map second)
+                            (filter #(= "create-team" (:name %))))
+                event  (first events)]
+            (t/is (= 1 (count events)))
+            (t/is (= (:id result) (:profile-id event)))
+            (t/is (= (:default-team-id result) (get-in event [:props :id])
+                     (get-in event [:props :team-id])))
+            (t/is (true? (get-in event [:props :is-default])))))))))
 
 ;; --- search-user: filter must be escaped (RED: currently not escaped)
 

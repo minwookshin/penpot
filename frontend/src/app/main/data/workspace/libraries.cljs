@@ -14,7 +14,11 @@
    [app.common.files.shapes-helpers :as cfsh]
    [app.common.geom.point :as gpt]
    [app.common.logging :as log]
+   [app.common.logic.duplicate :as cld]
+   [app.common.logic.groups :as clg]
+   [app.common.logic.instances :as cli]
    [app.common.logic.libraries :as cll]
+   [app.common.logic.library-assets :as clla]
    [app.common.logic.shapes :as cls]
    [app.common.logic.tokens :as clo]
    [app.common.logic.variants :as clv]
@@ -26,7 +30,8 @@
    [app.common.types.container :as ctn]
    [app.common.types.file :as ctf]
    [app.common.types.library :as ctl]
-   [app.common.types.shape.layout :as ctsl]
+   [app.common.types.shape :as cts]
+   [app.common.types.text :as cttx]
    [app.common.types.typography :as ctt]
    [app.common.uuid :as uuid]
    [app.config :as cf]
@@ -37,8 +42,9 @@
    [app.main.data.helpers :as dsh]
    [app.main.data.modal :as modal]
    [app.main.data.notifications :as ntf]
+   [app.main.data.persistence :as dps]
    [app.main.data.workspace :as-alias dw]
-   [app.main.data.workspace.groups :as dwg]
+   [app.main.data.workspace.main-propagation :as dwmp]
    [app.main.data.workspace.notifications :as-alias dwn]
    [app.main.data.workspace.pages :as-alias dwpg]
    [app.main.data.workspace.reflow :as wrf]
@@ -47,6 +53,10 @@
    [app.main.data.workspace.specialized-panel :as dwsp]
    [app.main.data.workspace.thumbnails :as dwt]
    [app.main.data.workspace.thumbnails-wasm :as dwt.wasm]
+   [app.main.data.workspace.tokens.application :as dwta]
+   [app.main.data.workspace.tokens.correction :as dwtc]
+   [app.main.data.workspace.tokens.drain :as-alias dwtd]
+   [app.main.data.workspace.tokens.leader :as leader]
    [app.main.data.workspace.tokens.propagation :as dwtp]
    [app.main.data.workspace.transforms :as dwtr]
    [app.main.data.workspace.undo :as dwu]
@@ -54,6 +64,7 @@
    [app.main.data.workspace.zoom :as dwz]
    [app.main.features :as features]
    [app.main.features.pointer-map :as fpmap]
+   [app.main.fonts :as fonts]
    [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.router :as rt]
@@ -107,6 +118,7 @@
     (map extract-change changes)))
 
 (declare sync-file)
+(declare notify-sync-file)
 
 (defn extract-path-if-missing
   [item]
@@ -117,12 +129,18 @@
       item
       (assoc  item :path path :name name))))
 
+(defn- without-color-ref
+  "A color picked from a library swatch keeps a reference to it; a library
+  color is the swatch itself and takes no reference."
+  [color]
+  (dissoc color :ref-id :ref-file))
+
 (defn add-color
   ([color]
    (add-color color nil))
 
   ([color {:keys [rename?] :or {rename? true}}]
-   (let [color (-> color
+   (let [color (-> (without-color-ref color)
                    (update :id #(or % (uuid/next)))
                    (assoc :name (or (get-in color [:image :name])
                                     (:color color)
@@ -168,6 +186,7 @@
   (assert (uuid? file-id) "expected a uuid instance for `file-id`")
 
   (let [color (-> (d/without-nils color)
+                  (without-color-ref)
                   (ctc/check-library-color))]
     (ptk/reify ::update-color
       ptk/WatchEvent
@@ -180,6 +199,7 @@
   (assert (uuid? file-id) "expected a uuid instance for `file-id`")
 
   (let [color (-> (d/without-nils color)
+                  (without-color-ref)
                   (ctc/check-library-color))]
 
     (ptk/reify ::update-color-data
@@ -241,62 +261,6 @@
                           (ctc/check-library-color))
             changes   (-> (pcb/empty-changes it)
                           (pcb/add-color new-color))]
-        (rx/of (dch/commit-changes changes))))))
-
-;; FIXME: this should be deleted
-(defn add-media
-  [media]
-  (let [media (ctf/check-file-media media)]
-    (ptk/reify ::add-media
-      ev/Event
-      (-data [_] media)
-
-      ptk/WatchEvent
-      (watch [it _ _]
-        (let [obj     (select-keys media [:id :name :width :height :mtype])
-              changes (-> (pcb/empty-changes it)
-                          (pcb/add-media obj))]
-          (rx/of (dch/commit-changes changes)))))))
-
-(defn rename-media
-  [id new-name]
-
-  (dm/assert!
-   "expected valid uuid for `id`"
-   (uuid? id))
-
-  (dm/assert!
-   "expected valid string for `new-name`"
-   (string? new-name))
-
-  (ptk/reify ::rename-media
-    ptk/WatchEvent
-    (watch [it state _]
-      (let [new-name (str/trim new-name)]
-        (if (str/empty? new-name)
-          (rx/empty)
-          (let [[path name] (cpn/split-group-name new-name)
-                data        (dsh/lookup-file-data state)
-                object      (get-in data [:media id])
-                new-object  (assoc object :path path :name name)
-                changes     (-> (pcb/empty-changes it)
-                                (pcb/with-library-data data)
-                                (pcb/update-media new-object))]
-            (rx/of (dch/commit-changes changes))))))))
-
-(defn delete-media
-  [{:keys [id]}]
-  (assert (uuid? id) "expected valid uuid for `id`")
-  (ptk/reify ::delete-media
-    ev/Event
-    (-data [_] {:id id})
-
-    ptk/WatchEvent
-    (watch [it state _]
-      (let [data        (dsh/lookup-file-data state)
-            changes (-> (pcb/empty-changes it)
-                        (pcb/with-library-data data)
-                        (pcb/delete-media id))]
         (rx/of (dch/commit-changes changes))))))
 
 (defn add-typography
@@ -405,11 +369,11 @@
        (let [file-id  (:current-file-id state)
              page-id  (:current-page-id state)
              objects  (dsh/lookup-page-objects state file-id page-id)
-             shapes   (dwg/shapes-for-grouping objects selected)
+             shapes   (clg/shapes-for-grouping objects selected)
              parents  (into #{} (map :parent-id) shapes)]
          (when-not (empty? shapes)
            (let [[root component-id changes]
-                 (cll/generate-add-component (pcb/empty-changes it) shapes objects page-id file-id
+                 (cli/generate-add-component (pcb/empty-changes it) shapes objects page-id file-id
                                              cfsh/prepare-create-artboard-from-selection)]
              (when id-ref
                (reset! id-ref component-id))
@@ -421,8 +385,7 @@
 
                 ;; When activated the wasm rendering we need to recreate its thumbnail on creation
                 (if (features/active-feature? state "render-wasm/v1")
-                  (rx/of (dwt.wasm/render-thumbnail file-id page-id (:id root))
-                         (dwt.wasm/persist-thumbnail file-id page-id (:id root)))
+                  (rx/of (dwt.wasm/render-thumbnail file-id page-id (:id root) :persist? true))
                   (rx/empty)))))))))))
 
 (defn add-component
@@ -442,7 +405,7 @@
                                      (cfh/clean-loops objects))
              selected-objects   (map #(get objects %) selected)
              ;; We don't want to change the structure of component copies
-             can-make-component (every? true? (map #(ctn/valid-shape-for-component? objects %) selected-objects))]
+             can-make-component (every? #(ctn/valid-shape-for-component? objects %) selected-objects)]
 
          (when can-make-component
            (rx/of (-> (add-component2 id-ref selected)
@@ -459,7 +422,7 @@
                                     (cfh/clean-loops objects))
             selected-objects   (map #(get objects %) selected)
             ;; We don't want to change the structure of component copies
-            can-make-component (every? true? (map #(ctn/valid-shape-for-component? objects %) selected-objects))
+            can-make-component (every? #(ctn/valid-shape-for-component? objects %) selected-objects)
             added-components   (map (fn [id]
                                       (with-meta (add-component2 [id])
                                         {:multiple true}))
@@ -498,23 +461,24 @@
   (ptk/reify ::rename-component-and-main-instance
     ptk/WatchEvent
     (watch [_ state _]
-      (let [name        (str/trim name)
-            clean-name  (cpn/clean-path name)
-            valid?      (and (not (str/ends-with? name "/"))
-                             (string? clean-name)
-                             (not (str/blank? clean-name)))
+      (let [clean-name (cpn/normalize-path-name name)
             data       (dsh/lookup-file-data state)
             component  (dm/get-in data [:components component-id])]
 
-        (when (and valid? component)
+        (when (and (some? clean-name) component)
           (let [shape-id (:main-instance-id component)
-                page-id  (:main-instance-page component)]
+                page-id  (:main-instance-page component)
+                undo-id  (js/Symbol)]
 
+            ;; the component and its main root are renamed in one undo step
             (rx/concat
-             (rx/of (rename-component component-id clean-name))
+             (rx/of (dwu/start-undo-transaction undo-id)
+                    (rename-component component-id clean-name))
 
              (when (and shape-id page-id)
-               (rx/of (dwsh/update-shapes [shape-id] #(assoc % :name clean-name) {:page-id page-id :stack-undo? true}))))))))))
+               (rx/of (dwsh/update-shapes [shape-id] #(assoc % :name clean-name) {:page-id page-id :stack-undo? true})))
+
+             (rx/of (dwu/commit-undo-transaction undo-id)))))))))
 
 (defn duplicate-component
   "Create a new component copied from the one with the given id."
@@ -529,9 +493,10 @@
 
              [main-instance changes]
              (-> (pcb/empty-changes it nil)
-                 (cll/generate-duplicate-component library component-id new-component-id))]
+                 (cld/generate-duplicate-component library component-id new-component-id))]
          (rx/of
-          (ptk/data-event :layout/update {:ids [(:id main-instance)]})
+          (ptk/data-event :layout/update {:page-id (:main-instance-page (get-in library [:data :components component-id]))
+                                          :ids [(:id main-instance)]})
           (dch/commit-changes changes)))))))
 
 (defn delete-component
@@ -587,7 +552,7 @@
             objects      (:objects comp-page)
 
             changes (-> (pcb/empty-changes it)
-                        (cll/generate-restore-component ldata component-id library-id comp-page objects))
+                        (cli/generate-restore-component ldata component-id library-id comp-page objects))
 
             page-id
             (->> changes :redo-changes (keep :page-id) first)
@@ -597,7 +562,12 @@
 
         (rx/of (dch/commit-changes changes)
                (when local?
-                 (ptk/data-event :layout/update {:page-id page-id :ids frames})))))))
+                 (ptk/data-event :layout/update {:page-id page-id :ids frames}))
+               ;; the restored main takes the current values of the tokens it
+               ;; applies, which no token edit reached while it was deleted
+               (if local?
+                 (dwtp/propagate-workspace-tokens)
+                 (dwtp/propagate-library-tokens library-id page-id [(:main-instance-id component)])))))))
 
 (defn restore-components
   "Restore multiple deleted component definded by a map with the component id as key and the component library as value"
@@ -617,7 +587,7 @@
   in the given file library. Then selects the newly created instance."
   ([file-id component-id position]
    (instantiate-component file-id component-id position nil))
-  ([file-id component-id position {:keys [start-move? initial-point id-ref origin]}]
+  ([file-id component-id position {:keys [start-move? initial-point id-ref origin frame-id]}]
    (dm/assert! (uuid? file-id))
    (dm/assert! (uuid? component-id))
    (dm/assert! (gpt/point? position))
@@ -634,13 +604,17 @@
              current-file-id (:current-file-id state)
 
              [new-shape changes]
-             (cll/generate-instantiate-component changes
+             (cli/generate-instantiate-component changes
                                                  objects
                                                  file-id
                                                  component-id
                                                  position
                                                  page
-                                                 libraries)
+                                                 libraries
+                                                 nil
+                                                 frame-id
+                                                 frame-id
+                                                 {:force-frame? (some? frame-id)})
              component (ctn/get-component-from-shape new-shape libraries)
 
              undo-id (js/Symbol)]
@@ -656,7 +630,8 @@
                      (merge (meta it))))
                 (dwu/start-undo-transaction undo-id)
                 (dch/commit-changes changes)
-                (dwtp/propagate-workspace-tokens)  ;; Make the new instance get the token values from the current file, not from the component's library
+                ;; Make the new instance get the token values from the current file, not from the component's library
+                (dwtp/propagate-workspace-tokens {:page-id (:id page) :root-ids [(:id new-shape)]})
                 (ptk/data-event :layout/update {:ids [(:id new-shape)]})
                 (dws/select-shapes (d/ordered-set (:id new-shape)))
                 (when start-move?
@@ -673,14 +648,14 @@
     (watch [it state _]
       (let [page-id   (:current-page-id state)
             file-id   (:current-file-id state)
+            objects   (dsh/lookup-page-objects state page-id)
 
             fdata     (dsh/lookup-file-data state file-id)
-            libraries (dsh/lookup-libraries state)
+            libraries (dsh/lookup-libraries state)]
 
-            changes   (-> (pcb/empty-changes it)
-                          (cll/generate-detach-component id fdata page-id libraries))]
-
-        (rx/of (dch/commit-changes changes))))))
+        (when (ctn/detachable? objects (get objects id))
+          (rx/of (dch/commit-changes (-> (pcb/empty-changes it)
+                                         (cli/generate-detach-component id fdata page-id libraries)))))))))
 
 (defn detach-components
   "Remove all references to components in the shapes with the given ids"
@@ -720,7 +695,7 @@
             changes (when can-detach?
                       (reduce
                        (fn [changes id]
-                         (cll/generate-detach-component changes id fdata page-id libraries))
+                         (cli/generate-detach-component changes id fdata page-id libraries))
                        (pcb/empty-changes it)
                        selected))]
 
@@ -742,6 +717,25 @@
                        (assoc :component-id (:id component))
                        (assoc :update-layout update-layout?))]
         (rx/of (rt/nav :workspace params ::rt/new-window true))))))
+
+(defn page-tokens-ready?
+  "Whether `event` tells that the page `page-id` holds the values of its
+  tokens."
+  [page-id event]
+  (and (ptk/type? ::dwtc/tokens-ready event)
+       (= page-id (:page-id (deref event)))))
+
+(defn go-to-page-then
+  "Open the page `page-id` and, at the first event of `stream` that
+  `ready?` takes, emit the events of `(f)`."
+  [stream ready? page-id f]
+  (rx/merge
+   (->> stream
+        (rx/filter ready?)
+        (rx/take 1)
+        (rx/observe-on :async)
+        (rx/mapcat (fn [_] (f))))
+   (rx/of (dcm/go-to-workspace :page-id page-id))))
 
 (defn go-to-local-component
   ;; id is the id of the component to go
@@ -772,16 +766,6 @@
                    (when update-layout?
                      (rx/of (ptk/data-event :layout/update {:ids parent-ids})))))))
 
-            redirect-to-page
-            (fn [page-id ids]
-              (rx/merge
-               (->> stream
-                    (rx/filter (ptk/type? ::dwpg/initialize-page))
-                    (rx/take 1)
-                    (rx/observe-on :async)
-                    (rx/mapcat (fn [_] (select-and-zoom ids))))
-               (rx/of (dcm/go-to-workspace :page-id page-id))))
-
             get-main-instance-id
             (fn [id page-id]
               (let [component (dm/get-in data [:components id])]
@@ -797,7 +781,7 @@
             (when (some? page-id)
               (if (= page-id current-page-id)
                 (select-and-zoom ids)
-                (redirect-to-page page-id ids)))))))))
+                (go-to-page-then stream (partial page-tokens-ready? page-id) page-id #(select-and-zoom ids))))))))))
 
 (defn library-thumbnails-fetched
   [thumbnails]
@@ -815,38 +799,40 @@
       (->> (rp/cmd! :get-file-object-thumbnails {:file-id library-id :tag "component"})
            (rx/map library-thumbnails-fetched)))))
 
-(defn ext-library-changed
-  [library-id modified-at revn changes]
-
-  (assert (uuid? library-id)
-          "expected valid uuid for library-id")
-
-  (assert (ch/check-changes changes)
-          "expected valid changes vector")
-
-  (ptk/reify ::ext-library-changed
-    ptk/UpdateEvent
-    (update [_ state]
-      (-> state
-          (update-in [:files library-id]
-                     assoc :modified-at modified-at :revn revn)
-          (d/update-in-when [:files library-id :data]
-                            ch/process-changes changes)))
-
-    ptk/WatchEvent
-    (watch [_ _ stream]
-      (let [stopper-s (rx/filter (ptk/type? ::ext-library-changed) stream)]
-        (->>
-         (rx/merge
-          (->> (rx/of library-id)
-               (rx/delay 5000)
-               (rx/map fetch-library-thumbnails))
-          (when (ch/tokens-lib-changed? changes)
-            (rx/of (dwtp/propagate-workspace-tokens)))
-          (when (ch/notifiable-token-change-occured? changes)
-            (rx/of (ntf/info (tr "workspace.tokens.notifications.source-sets-or-themes-updated")))))
-
-         (rx/take-until stopper-s))))))
+(defn library-change-effects
+  "Refreshes the effects of a library delta after the store has applied it."
+  ([library-id changes notify-token-update?]
+   (library-change-effects library-id changes notify-token-update? nil))
+  ([library-id changes notify-token-update? {:keys [previous-tokens context]}]
+   (ptk/reify ::library-change-effects
+     IDeref
+     (-deref [_] library-id)
+     ptk/WatchEvent
+     (watch [_ state stream]
+       (let [stopper-s (rx/filter #(or (ptk/type? ::dw/finalize-workspace %)
+                                       (ptk/type? ::dw/initialize-workspace %)
+                                       (and (ptk/type? ::library-change-effects %)
+                                            (= library-id @%)))
+                                  stream)
+             opts      {:previous-tokens previous-tokens :context context}]
+         (->>
+          (rx/merge
+           (->> (rx/of library-id)
+                (rx/delay 5000)
+                (rx/map fetch-library-thumbnails))
+           (when (and (ch/tokens-lib-changed? changes)
+                      (or (nil? context) (dwtp/reconciliation-context-current? state context)))
+             (if (dwta/lazy? state)
+               (rx/concat
+                ;; The file-topic notification already drives the open file's page check.
+                (when (not= library-id (:current-file-id state))
+                  (rx/of (dwtc/check-page {:ids #{} :remote? true})))
+                (when (leader/file-leader? (:workspace-presence state) (:session-id state))
+                  (rx/of (dwtp/propagate-workspace-tokens (assoc opts :thumbnails-only? true)))))
+               (rx/of (dwtp/propagate-workspace-tokens opts))))
+           (when (and notify-token-update? (ch/notifiable-token-change-occured? changes))
+             (rx/of (ntf/info (tr "workspace.tokens.notifications.source-sets-or-themes-updated")))))
+          (rx/take-until stopper-s)))))))
 
 (defn reset-component
   "Cancels all modifications in the shape with the given id, and all its children, in
@@ -907,7 +893,9 @@
      ptk/WatchEvent
      (watch [it state _]
        (log/info :msg "UPDATE-COMPONENT of shape" :id (str id) :undo-group undo-group)
-       (let [page-id       (:current-page-id state)
+       (let [;; One undo group for the commits in both files
+             undo-group    (or undo-group (uuid/next))
+             page-id       (:current-page-id state)
 
              libraries     (dsh/lookup-libraries state)
              file          (dsh/lookup-file state)
@@ -917,30 +905,12 @@
              shape         (ctn/get-shape container id)]
 
          (when (ctk/instance-head? shape)
-           (let [changes
+           (let [[local-changes nonlocal-changes]
                  (-> (pcb/empty-changes it)
                      (pcb/set-undo-group undo-group)
                      (pcb/with-container container)
-                     (cll/generate-sync-shape-inverse fdata libraries container id))
-
-                 ldata     (->> (:component-file shape)
-                                (dsh/lookup-file-data state))
-
-                 xf-filter (comp
-                            (filter :local-change?)
-                            (map #(dissoc % :local-change?)))
-
-                 local-changes (-> changes
-                                   (update :redo-changes #(into [] xf-filter %))
-                                   (update :undo-changes #(into [] xf-filter %)))
-
-                 xf-remove (comp
-                            (remove :local-change?)
-                            (map #(dissoc % :local-change?)))
-
-                 nonlocal-changes (-> changes
-                                      (update :redo-changes #(into [] xf-remove %))
-                                      (update :undo-changes #(into [] xf-remove %)))]
+                     (cll/generate-sync-shape-inverse libraries container id)
+                     (cll/split-local-changes))]
 
              (log/debug :msg "UPDATE-COMPONENT finished"
                         :js/local-changes (log-changes
@@ -950,13 +920,28 @@
                                               (:redo-changes nonlocal-changes)
                                               fdata))
 
-             (rx/of
-              (when (seq (:redo-changes local-changes))
-                (dch/commit-changes (assoc local-changes
-                                           :file-id (:id file))))
-              (when (seq (:redo-changes nonlocal-changes))
-                (dch/commit-changes (assoc nonlocal-changes
-                                           :file-id (:id ldata))))))))))))
+             (rx/concat
+              (rx/of
+               (when (seq (:redo-changes local-changes))
+                 (dch/commit-changes (assoc local-changes
+                                            :file-id (:id file))))
+               (when (seq (:redo-changes nonlocal-changes))
+                 (dch/commit-changes (assoc nonlocal-changes
+                                            :file-id (:component-file shape)))))
+              ;; the layouts it changes in this file, the main's among them
+              ;; when its component is local, reflow as those of the copies
+              ;; a sync changes
+              (->> (cond-> (:redo-changes local-changes)
+                     (= (:component-file shape) (:id file))
+                     (into (:redo-changes nonlocal-changes)))
+                   (mapcat #(map (fn [frame] [(:page-id %) (:id frame)]) (ch/frames-changed fdata %)))
+                   (distinct)
+                   (group-by first)
+                   (map (fn [[page-id frames]]
+                          (ptk/data-event :layout/update {:page-id page-id
+                                                          :ids (mapv second frames)
+                                                          :undo-group undo-group})))
+                   (rx/from))))))))))
 
 (defn- update-component-thumbnail-sync
   [state component-id file-id tag]
@@ -964,11 +949,12 @@
         component (ctkl/get-component data component-id)
         page-id   (:main-instance-page component)
         root-id   (:main-instance-id component)]
-    (if (and (= tag "component")
-             (features/active-feature? state "render-wasm/v1"))
-      ;; WASM: render immediately, UI only — server persist happens
-      ;; on the debounced path (update-component-thumbnail)
-      (dwt.wasm/render-thumbnail file-id page-id root-id)
+    (if (features/active-feature? state "render-wasm/v1")
+      ;; WASM: ask the worker to render it for the UI, without uploading;
+      ;; the debounced path (update-component-thumbnail) uploads it. Frame
+      ;; thumbnails are only shown by the SVG viewport.
+      (when (= tag "component")
+        (dwt.wasm/render-thumbnail file-id page-id root-id))
       (dwt/update-thumbnail file-id page-id root-id tag "update-component-thumbnail-sync"))))
 
 (defn- render-component-thumbnail-event
@@ -977,139 +963,244 @@
     (update-component-thumbnail-sync
      @st/state component-id file-id "component")))
 
+(defn- component-sync-provenance
+  [provenance file-id]
+  (cond-> (select-keys provenance [:revision-undo-group ::source-context ::dch/undo-origin])
+    (get-in provenance [::target-contexts file-id])
+    (assoc ::dch/derived-from (get-in provenance [::target-contexts file-id]))))
+
+(defn- sync-source-current?
+  [state provenance]
+  (if-let [{:keys [file-id] :as context} (::source-context provenance)]
+    (= context (dch/get-commit-context state file-id))
+    true))
+
+(defn- component-sync-events
+  "The events that sync the copies of the components `component-ids` of the
+  library `file-id`: in the current file, and in the library when it is
+  another file."
+  [current-file-id component-ids file-id undo-group provenance]
+  (map (fn [target-id]
+         (sync-file target-id file-id :components component-ids undo-group
+                    (component-sync-provenance provenance target-id)))
+       (cond-> [current-file-id]
+         (not= current-file-id file-id) (conj file-id))))
+
 (defn update-component-sync
+  "Update the main of the copy `shape-id` from the copy (see
+  `update-component`), in one undo entry with the sync of its copies."
   ([shape-id file-id] (update-component-sync shape-id file-id nil))
   ([shape-id file-id undo-group]
    (ptk/reify ::update-component-sync
      ptk/WatchEvent
      (watch [_ state _]
-       (let [current-file-id (:current-file-id state)
-             current-file?   (= current-file-id file-id)
+       (let [page         (dsh/lookup-page state)
+             shape        (ctn/get-shape page shape-id)
+             component-id (:component-id shape)
+             undo-id      (js/Symbol)
+             ;; One undo group for the update and the syncs, in any file
+             undo-group   (or undo-group (uuid/next))]
+         (rx/concat
+          (rx/of (dwu/start-undo-transaction undo-id)
+                 (update-component shape-id undo-group)
+                 ;; The main may be on another page.
+                 (update-component-thumbnail-sync state component-id file-id "frame")
+                 (update-component-thumbnail-sync state component-id file-id "component"))
+          (rx/from (component-sync-events (:current-file-id state) #{component-id} file-id undo-group nil))
+          (rx/of (dwu/commit-undo-transaction undo-id))))))))
 
-             page            (dsh/lookup-page state)
-             shape           (ctn/get-shape page shape-id)
-             component-id    (:component-id shape)
-             undo-id         (js/Symbol)]
-         (rx/of
-          (dwu/start-undo-transaction undo-id)
-          (update-component shape-id undo-group)
-
-          ;; These calls are necessary for properly sync thumbnails
-          ;; when a main component does not live in the same page.
-          (update-component-thumbnail-sync state component-id file-id "frame")
-          (update-component-thumbnail-sync state component-id file-id "component")
-
-          (sync-file current-file-id file-id :components component-id undo-group)
-          (when (not current-file?)
-            (sync-file file-id file-id :components component-id undo-group))
-          (dwu/commit-undo-transaction undo-id)))))))
-
-(defn launch-component-sync
-  "Launch a sync of the current file and of the library file of the given component."
-  ([component-id file-id] (launch-component-sync component-id file-id nil))
-  ([component-id file-id undo-group]
-   (ptk/reify ::launch-component-sync
+(defn launch-components-sync
+  "Launch a sync of the current file and of the library file of the
+  components `component-ids`, a set."
+  ([component-ids file-id] (launch-components-sync component-ids file-id nil))
+  ([component-ids file-id undo-group]
+   (launch-components-sync component-ids file-id undo-group nil))
+  ([component-ids file-id undo-group provenance]
+   (ptk/reify ::launch-components-sync
      ptk/WatchEvent
      (watch [_ state _]
        (let [current-file-id (:current-file-id state)
-             undo-id         (js/Symbol)]
-         (rx/of
-          (dwu/start-undo-transaction undo-id)
-          (sync-file current-file-id file-id :components component-id undo-group)
-          (when (not= current-file-id file-id)
-            (sync-file file-id file-id :components component-id undo-group))
-          (dwu/commit-undo-transaction undo-id)))))))
+             undo-id         (js/Symbol)
+             provenance      (cond-> provenance undo-group (assoc ::dch/undo-origin undo-group))
+             ;; One undo group for the syncs of both files
+             undo-group      (or undo-group (uuid/next))]
+         (when (and current-file-id (sync-source-current? state provenance))
+           (rx/concat
+            (rx/of (dwu/start-undo-transaction undo-id))
+            (rx/from (component-sync-events current-file-id component-ids file-id undo-group provenance))
+            (rx/of (dwu/commit-undo-transaction undo-id)))))))))
 
-(defn update-component-thumbnail
-  "Update the thumbnail of the component with the given id, in the
-   current file and in the imported libraries.
-   For WASM, re-renders and persists to the server in one step.
-   For SVG, update-thumbnail already handles both render + persist."
-  [component-id file-id]
-  (ptk/reify ::update-component-thumbnail
+(defn update-component-thumbnails
+  "Update the thumbnails of `components`, a coll of [component-id file-id]:
+  rendered and uploaded by the worker with render-wasm, one after another
+  otherwise."
+  [components]
+  (ptk/reify ::update-component-thumbnails
     ptk/WatchEvent
     (watch [_ state _]
       (if (features/active-feature? state "render-wasm/v1")
-        (let [data      (dsh/lookup-file-data state file-id)
-              component (ctkl/get-component data component-id)
-              page-id   (:main-instance-page component)
-              root-id   (:main-instance-id component)]
-          (rx/of (dwt.wasm/render-thumbnail file-id page-id root-id :persist? true)))
-        (rx/of (update-component-thumbnail-sync state component-id file-id "component"))))))
+        (->> (rx/from components)
+             (rx/map (fn [[component-id file-id]]
+                       (let [data      (dsh/lookup-file-data state file-id)
+                             component (ctkl/get-component data component-id)]
+                         (when component
+                           (dwt.wasm/render-thumbnail file-id
+                                                      (:main-instance-page component)
+                                                      (:main-instance-id component)
+                                                      :persist? true)))))
+             (rx/filter some?))
+        (->> (rx/from components)
+             (rx/map (fn [[component-id file-id]]
+                       (update-component-thumbnail-sync state component-id file-id "component"))))))))
 
-(defn- find-shape-index
-  [objects id shape-id]
-  (let [object (get objects id)]
-    (when object
-      (let [shapes (:shapes object)]
-        (or (->> shapes
-                 (map-indexed (fn [index shape] [shape index]))
-                 (filter #(= shape-id (first %)))
-                 first
-                 second)
-            0)))))
+(def component-swap-layout-ids-type
+  "Companion DataEvent type emitted by `component-swap` when `:skip-layout?`
+   is set. Batch callers filter this exact keyword (libraries ns) — never a
+   bare `::component-swap-layout-ids` in another namespace."
+  ::component-swap-layout-ids)
+
+(def ^:private component-swap-batch-done-type
+  ::component-swap-batch-done)
+
+(defn coalesce-skipped-layout
+  "While `swap-source` runs, collect companion layout-id DataEvents from
+   `stream`, then emit the union of ids for each destination and context.
+
+   `swap-source` must emit WatchEvents already configured with
+   `:skip-layout? true`. Uses a done marker (not `(rx/take (count …))`) so
+   no-op swaps cannot hang the fold. Reads the buffer inside `rx/defer` so
+   the id set is not frozen empty when `watch` returns."
+  [stream swap-source]
+  (let [layouts (volatile! {})]
+    (rx/concat
+     (rx/merge
+      (->> stream
+           (rx/take-until (rx/filter (ptk/type? component-swap-batch-done-type) stream))
+           (rx/filter (ptk/type? component-swap-layout-ids-type))
+           (rx/tap (fn [ev]
+                     (let [payload @ev
+                           target  (dissoc payload :ids)]
+                       (vswap! layouts update target (fnil into []) (:ids payload)))))
+           (rx/ignore))
+      (rx/concat
+       swap-source
+       (rx/of (ptk/data-event component-swap-batch-done-type {}))))
+     (rx/defer
+      #(rx/from (map (fn [[target ids]]
+                       (ptk/data-event :layout/update (assoc target :ids ids)))
+                     @layouts))))))
+
+(defn- closest-font-variant
+  "The id of the variant of the family of the text node `node` closest to its
+   weight and style, when its variant is not one of the family's."
+  [node]
+  (when-let [font (fonts/get-font-data (:font-id node))]
+    (when-not (d/seek #(= (:id %) (:font-variant-id node)) (:variants font))
+      (:id (fonts/find-closest-variant font (:font-weight node) (:font-style node))))))
+
+(defn fix-font-variants
+  "`changes` with each text content they set given variants of its own
+   families: a sync or a variant switch can take a copy text's family from
+   one side and its weight from the other (`mem:common/component-sync-contract`)."
+  [changes]
+  (let [fix-operation
+        (fn [{:keys [type attr val] :as operation}]
+          (if (and (= type :set) (= attr :content) (cttx/is-root-node? val))
+            (update operation :val cttx/update-font-variants closest-font-variant)
+            operation))]
+    (update changes :redo-changes
+            (fn [redo-changes]
+              (mapv (fn [change]
+                      (cond-> change
+                        (= :mod-obj (:type change))
+                        (update :operations #(mapv fix-operation %))))
+                    redo-changes)))))
 
 (defn component-swap
-  "Swaps a component with another one"
-  [shape file-id id-new-component keep-touched?]
-  (dm/assert! (uuid? id-new-component))
-  (dm/assert! (uuid? file-id))
-  (ptk/reify ::component-swap
-    ptk/WatchEvent
-    (watch [it state _]
-      ;; First delete shapes so we have space in the layout otherwise we can have problems
-      ;; in the grid creating new rows/columns to make space
-      (let [libraries   (dsh/lookup-libraries state)
-            page        (dsh/lookup-page state)
-            objects     (:objects page)
-            parent      (get objects (:parent-id shape))
+  "Swaps a component with another one.
 
-            ldata       (dsh/lookup-file-data state file-id)
-            orig-shapes (when keep-touched? (cfh/get-children-with-self objects (:id shape)))
+   Optional `opts`:
+   - `:skip-select?` — do not emit `select-shape` after the swap (batch callers
+     restore selection once).
+   - `:skip-layout?` — do not emit `:layout/update`; emit a companion
+     `component-swap-layout-ids-type` DataEvent instead so the batch can
+     coalesce one layout update."
+  ([shape file-id id-new-component keep-touched?]
+   (component-swap shape file-id id-new-component keep-touched? nil))
+  ([shape file-id id-new-component keep-touched?
+    {:keys [skip-select? skip-layout?] :or {skip-select? false skip-layout? false}}]
+   (dm/assert! (uuid? id-new-component))
+   (dm/assert! (uuid? file-id))
+   (ptk/reify ::component-swap
+     ptk/WatchEvent
+     (watch [it state _]
+       ;; First delete shapes so we have space in the layout otherwise we can have problems
+       ;; in the grid creating new rows/columns to make space
+       (let [libraries (dsh/lookup-libraries state)
+             page      (dsh/lookup-page state)
+             objects   (:objects page)]
+         ;; Re-read from live state: sibling swaps / layout can move this head.
+         ;; Gone from objects → no-op (do not swap a closed-over stale shape).
+         (if-let [shape (get objects (:id shape))]
+           (let [ldata      (dsh/lookup-file-data state file-id)
+                 undo-id    (js/Symbol)
+                 tx         (get-in state [:workspace-undo :transaction])
+                 undo-group (or (:undo-group tx) (:commit-group tx)
+                                (uuid/next))
 
-            ;; If the target parent is a grid layout we need to pass the target cell
-            target-cell (when (ctsl/grid-layout? parent)
-                          (ctsl/get-cell-by-shape-id parent (:id shape)))
+                 [new-shape changes update-layout-ids]
+                 (-> (pcb/empty-changes it (:id page))
+                     (pcb/set-undo-group undo-group)
+                     (clv/generate-component-swap-in-place page libraries ldata shape
+                                                           id-new-component keep-touched?))
 
-            index (find-shape-index objects (:parent-id shape) (:id shape))
+                 updated-objects  (pcb/get-objects changes)
+                 new-children-ids (cfh/get-children-ids-with-self updated-objects (:id new-shape))
+                 new-text-ids     (->> new-children-ids
+                                       (keep (fn [id]
+                                               (when-let [child (get updated-objects id)]
+                                                 (when (and (cfh/text-shape? child)
+                                                            (not= :fixed (:grow-type child)))
+                                                   id))))
+                                       (vec))
 
-            ;; Store the properties that need to be maintained when the component is swapped
-            keep-props-values (select-keys shape ctk/swap-keep-attrs)
+                 ;; A swap inside a main also syncs the copies of that main,
+                 ;; so the commit does not leave them with the old component
+                 {:keys [changes layout-ids follow-up]}
+                 (dwmp/propagate-main-changes state changes (:id page))
 
-            undo-id (js/Symbol)
-            undo-group (uuid/next)
-
-            [new-shape all-parents changes]
-            (-> (pcb/empty-changes it (:id page))
-                (pcb/set-undo-group undo-group)
-                (cll/generate-component-swap objects shape ldata page libraries id-new-component
-                                             index target-cell keep-props-values keep-touched?))
-
-            updated-objects  (pcb/get-objects changes)
-            new-children-ids (cfh/get-children-ids-with-self updated-objects (:id new-shape))
-            new-text-ids     (->> new-children-ids
-                                  (keep (fn [id]
-                                          (when-let [child (get updated-objects id)]
-                                            (when (and (cfh/text-shape? child)
-                                                       (not= :fixed (:grow-type child)))
-                                              id))))
-                                  (vec))
-
-            [changes parents-of-swapped]
-            (if keep-touched?
-              (clv/generate-keep-touched changes new-shape shape orig-shapes page libraries ldata)
-              [changes []])
-            update-layout-ids (concat all-parents parents-of-swapped new-children-ids)]
-        (rx/of
-         (dwu/start-undo-transaction undo-id)
-         (dch/commit-changes changes)
-         (dwtp/propagate-workspace-tokens)  ;; Make the new instance get the token values from the current file, not from the component's library
-         (when (and (features/active-feature? state "render-wasm/v1")
-                    (seq new-text-ids))
-           (dwwt/resize-wasm-text-all new-text-ids {:skip-component-sync? true}))
-         (ptk/data-event :layout/update {:ids update-layout-ids :undo-group undo-group})
-         (dwu/commit-undo-transaction undo-id)
-         (dws/select-shape (:id new-shape) false))))))
+                 update-layout-ids (concat update-layout-ids new-children-ids layout-ids)]
+             (rx/of
+              (dwu/start-undo-transaction undo-id)
+              (dwmp/commit-with-follow-up
+               (fix-font-variants changes)
+               (fn [commit]
+                 (let [group        (:undo-group commit)
+                       undo-options {:undo-group group
+                                     :revision-undo-group (get commit :revision-undo-group group)
+                                     :page-id (:id page)
+                                     ::dch/derived-from (::dch/context commit)
+                                     ::dch/undo-origin group}
+                       layout       (assoc undo-options :ids update-layout-ids)]
+                   (rx/concat
+                    (follow-up commit)
+                    (rx/of
+                     ;; Use the current file's tokens, not the component library's.
+                     (dwtp/propagate-workspace-tokens
+                      (assoc (dissoc undo-options ::dch/undo-origin)
+                             :root-ids [(:id new-shape)]))
+                     (when (and (features/active-feature? state "render-wasm/v1")
+                                (seq new-text-ids))
+                       (dwwt/resize-wasm-text-all new-text-ids
+                                                  (assoc undo-options :skip-component-sync? true)))
+                     (if skip-layout?
+                       (ptk/data-event component-swap-layout-ids-type
+                                       (assoc layout :file-id (:file-id commit)))
+                       (dwmp/layout-update commit layout))
+                     (when-not skip-select?
+                       (dws/select-shape (:id new-shape) false)))))))
+              (dwu/commit-undo-transaction undo-id)))
+           (rx/empty)))))))
 
 (defn component-multi-swap
   "Swaps several components with another one"
@@ -1123,29 +1214,73 @@
       {::ev/name "component-swap"})
 
     ptk/WatchEvent
-    (watch [_ state _]
-      (let [undo-id (js/Symbol)]
+    (watch [_ state stream]
+      (let [undo-id   (js/Symbol)
+            swap-opts {:skip-select? true :skip-layout? true}]
         (log/info :msg "COMPONENT-SWAP"
                   :file (debug-pretty-file file-id state)
                   :id-new-component id-new-component
                   :undo-id undo-id)
         (rx/concat
          (rx/of (dwu/start-undo-transaction undo-id))
-         (rx/map #(component-swap % file-id id-new-component false) (rx/from shapes))
-         (rx/of (dwu/commit-undo-transaction undo-id))
-         (rx/of (dwsp/open-specialized-panel :component-swap)))))))
+         (coalesce-skipped-layout
+          stream
+          (->> (rx/from shapes)
+               (rx/map #(component-swap % file-id id-new-component false swap-opts))))
+         (rx/of (dwu/commit-undo-transaction undo-id)
+                (dwsp/open-specialized-panel :component-swap)))))))
 
 (def valid-asset-types
   #{:colors :components :typographies})
 
-(defn- sync-file-pending-ids
-  [file-id changes]
-  ;; Track the file and every changed page object.
-  (into #{file-id}
+(def ^:private text-size-attrs
+  "Shape attributes whose change can change the size of an auto-grow text."
+  #{:grow-type :width :height :layout-item-h-sizing :layout-item-v-sizing})
+
+(defn- without-fills
+  "Text `content` without its fills, which do not change its layout."
+  [content]
+  (cttx/transform-nodes #(apply dissoc % :fills cttx/text-fill-attrs) content))
+
+(defn- text-size-change?
+  "True when `change` can change the size of the text `shape`: it sets a
+  size attribute, or content that differs in more than its fills. Sync only
+  emits operations for attributes that changed."
+  [shape {:keys [type operations]}]
+  (and (= :mod-obj type)
+       (some (fn [{:keys [attr val] :as op}]
+               (and (= :set (:type op))
+                    (or (contains? text-size-attrs attr)
+                        (and (= :content attr)
+                             (not= (without-fills (:content shape))
+                                   (without-fills val))))))
+             operations)))
+
+(defn- grow-type-after
+  "Grow type of text `shape` once `change` is applied."
+  [shape {:keys [operations]}]
+  (or (->> operations
+           (filter #(and (= :set (:type %)) (= :grow-type (:attr %))))
+           (last)
+           :val)
+      (:grow-type shape)))
+
+(defn- sync-auto-grow-text-ids-on-page
+  "Text ids from sync redo-changes on `page-id` that are auto-grow once the
+  change is applied and whose size the change can alter. Shapes come from
+  pre-commit `objects`; the grow type comes from the change when it sets
+  one. Off-page, non-text and ids :fixed after the change are excluded."
+  [changes page-id objects]
+  (into []
         (comp
-         (filter :page-id)
-         (keep :id)
-         (remove uuid/zero?))
+         (filter #(= page-id (:page-id %)))
+         (filter (fn [{:keys [id] :as change}]
+                   (when-let [shape (get objects id)]
+                     (and (cfh/text-shape? shape)
+                          (not= :fixed (grow-type-after shape change))
+                          (text-size-change? shape change)))))
+         (map :id)
+         (distinct))
         (:redo-changes changes)))
 
 (defn set-updating-library
@@ -1157,31 +1292,134 @@
         (assoc state :updating-library true)
         (dissoc state :updating-library)))))
 
-(defn- sync-file-frontend-events
-  [file-id changes updated-frames undo-group]
-  (rx/concat
-   (rx/of (set-updating-library false)
-          (ntf/hide {:tag :sync-dialog}))
-   (when (seq (:redo-changes changes))
-     (rx/of (dch/commit-changes changes)))
-   (when-not (empty? updated-frames)
-     (let [frames-by-page (group-by :page-id updated-frames)]
-       (rx/merge
-        ;; Emit one layout/update event for each page.
-        (->> frames-by-page
-             (map (fn [[page-id frames]]
-                    (ptk/data-event :layout/update
-                                    {:page-id page-id
-                                     :ids (map :id frames)
-                                     :undo-group undo-group})))
-             (rx/from))
-        (->> (rx/from updated-frames)
-             (rx/mapcat
-              (fn [shape]
-                (rx/of
-                 (dwt/clear-thumbnail file-id (:page-id shape) (:id shape) "frame")
-                 (when-not (= (:frame-id shape) uuid/zero)
-                   (dwt/clear-thumbnail file-id (:page-id shape) (:frame-id shape) "frame")))))))))))
+(defn- sync-file-follow-up
+  "After a sync commit, schedule current-page auto-grow text re-measure,
+   then layout. Re-measure heals box size only; it does not clear a stale
+  :geometry-group flag. The re-measure commit carries
+  :skip-component-sync? so it does not start another sync; the resize
+  itself never marks :geometry-group (it uses :ignore-touched). Keep
+  per-page updated-frames layout and thumbnail clears.
+  An auto-grow text copy with overridden content keeps its own size on
+  sync on each axis its content sets (width for :auto-width, height for
+  both), using the grow type the copy ends with after the sync: the
+  main's size on that axis is not a change. The copy still
+  follows the main's position and other axis. When the sync changes its
+  content or size, the re-measure updates the size on the current page,
+  and the page-open check on other pages."
+  [commit updated-frames current-page-id objects wasm?]
+  (let [undo-options  (assoc (select-keys commit [:revision-undo-group :undo-group])
+                             ::dch/derived-from (::dch/context commit)
+                             ::dch/undo-origin (:undo-group commit))
+        layout-event  (fn [page-id ids]
+                        (ptk/data-event :layout/update
+                                        (assoc undo-options :file-id (:file-id commit)
+                                               :page-id page-id :ids ids)))
+        remeasure-ids (when (and wasm? (some? current-page-id))
+                        (sync-auto-grow-text-ids-on-page commit current-page-id objects))
+        frames-by-page (group-by :page-id updated-frames)
+        ;; Re-measure-only layout when the current page has texts to heal but
+        ;; no synced frames entry (covers empty updated-frames too).
+        remeasure-only-layout? (and (seq remeasure-ids)
+                                    (nil? (get frames-by-page current-page-id)))]
+    (rx/concat
+     ;; Schedule re-measure before layout (swap pattern: debounce ~40ms vs
+     ;; layout buffer ~100ms).
+     (when (seq remeasure-ids)
+       (rx/of (dwwt/resize-wasm-text-all remeasure-ids
+                                         (assoc undo-options :page-id current-page-id :skip-component-sync? true))))
+     (rx/merge
+      ;; Per-page layout for synced frames; merge re-measure ids into the
+      ;; current page so hug sees the post-re-measure box.
+      (->> frames-by-page
+           (map (fn [[page-id frames]]
+                  (let [ids (cond-> (mapv :id frames)
+                              (and (= page-id current-page-id)
+                                   (seq remeasure-ids))
+                              (into remeasure-ids))]
+                    (layout-event page-id ids))))
+           (rx/from))
+      (when remeasure-only-layout?
+        (rx/of (layout-event current-page-id remeasure-ids)))
+      (dwmp/clear-frame-thumbnails (:file-id commit) updated-frames)))))
+
+(defn- mark-library-synced
+  "Tells the backend that `file-id` is synced with `library-id`. Only the
+  update notice depends on it, so a failure (e.g. edit rights lost
+  meanwhile) is logged and ignored."
+  [file-id library-id]
+  (->> (rp/cmd! :update-file-library-sync-status
+                {:file-id file-id
+                 :library-id library-id})
+       (rx/catch (fn [cause]
+                   (log/warn :hint "unable to mark the library as synced"
+                             :file-id (str file-id)
+                             :library-id (str library-id)
+                             :cause cause)
+                   (rx/empty)))))
+
+(defn- restore-library-synced-at
+  "Puts back the sync date of `library-id` a rejected sync moved forward,
+   so its update notice can show again."
+  [library-id synced-at]
+  (ptk/reify ::restore-library-synced-at
+    ptk/UpdateEvent
+    (update [_ state]
+      (d/update-in-when state [:files library-id] assoc :synced-at synced-at))))
+
+(defn- sync-save-events
+  [stream frontend-s {:keys [file-id library-id file-vern undo-group synced-at restore-at refused]}]
+  (let [stopper-s     (rx/filter #(or (ptk/type? ::dw/finalize-workspace %)
+                                      (ptk/type? ::dw/initialize-workspace %)
+                                      (and (ptk/type? ::dw/bundle-fetched %)
+                                           (= file-id (:file-id @%))
+                                           (not= file-vern (get-in @% [:file :vern]))))
+                                 stream)
+        same-file?    #(contains? (:file-ids @%) file-id)
+        same-group?   #(contains? (:undo-groups @%) undo-group)
+        rejected-s    (->> stream
+                           (rx/filter (ptk/type? ::dps/save-rejected))
+                           (rx/filter same-file?)
+                           (rx/filter same-group?))
+        rolled-back-s (->> stream
+                           (rx/filter (ptk/type? ::dps/rolled-back))
+                           (rx/filter same-file?))
+        restore       (if (= ::unchanged synced-at)
+                        (rx/empty)
+                        (rx/of (restore-library-synced-at library-id synced-at)))
+        saved-s       (->> (rx/concat (rx/ignore frontend-s) (rx/of nil))
+                           (rx/mapcat (fn [_]
+                                        (if @refused
+                                          (rx/of ::refused)
+                                          (->> (rx/timer 3000)
+                                               (rx/mapcat (fn [_] (dps/wait-persisted)))
+                                               (rx/map (constantly ::saved))
+                                               (rx/if-empty ::failed))))))]
+    (->> (rx/merge (rx/map (constantly ::rejected) rejected-s) saved-s)
+         (rx/take 1)
+         (rx/mapcat
+          (fn [outcome]
+            (case outcome
+              ::refused restore
+              ::saved
+              (rx/concat
+               (mark-library-synced file-id library-id)
+               (when restore-at
+                 (rx/of #(d/update-in-when % [:files library-id]
+                                           (fn [library]
+                                             (if (identical? restore-at (::dps/restored-library-at library))
+                                               (dissoc library ::dps/restored-library-at)
+                                               library))))))
+              ;; Restore the date now, but check for updates only when the
+              ;; rollback reaches the live file. Terminal releases keep the
+              ;; existing file-only match.
+              (rx/merge
+               (->> (cond->> rolled-back-s
+                      (= outcome ::rejected) (rx/filter same-group?))
+                    (rx/take 1)
+                    (rx/mapcat (fn [_] (dps/wait-persisted)))
+                    (rx/map (fn [_] (notify-sync-file))))
+               restore))))
+         (rx/take-until stopper-s))))
 
 (defn sync-file
   "Synchronize the given file from the given library. Walk through all
@@ -1191,82 +1429,138 @@
 
   If it's known that only one asset has changed, you can give its
   type and id, and only shapes that use it will be synced, thus avoiding
-  a lot of unneeded checks."
+  a lot of unneeded checks. For components, the id can also be a set.
+  Only a sync of the whole library marks it as synced, so the updates of
+  its other assets are still offered."
   ([file-id library-id]
    (sync-file file-id library-id nil nil))
   ([file-id library-id asset-type asset-id]
    (sync-file file-id library-id asset-type asset-id nil))
   ([file-id library-id asset-type asset-id undo-group]
+   (sync-file file-id library-id asset-type asset-id undo-group nil))
+  ([file-id library-id asset-type asset-id undo-group provenance]
    (dm/assert! (uuid? file-id))
    (dm/assert! (uuid? library-id))
    (dm/assert! (or (nil? asset-type)
                    (contains? valid-asset-types asset-type)))
    (dm/assert! (or (nil? asset-id)
-                   (uuid? asset-id)))
-   (ptk/reify ::sync-file
-     ptk/UpdateEvent
-     (update [_ state]
-       (if (and (not= library-id (:current-file-id state))
-                (nil? asset-id))
-         (d/update-in-when state [:files library-id] assoc :synced-at (ct/now))
-         state))
+                   (uuid? asset-id)
+                   (and (= :components asset-type)
+                        (set? asset-id))))
+   (let [;; The sync date this sync replaced, if it replaced one
+         synced-at (volatile! ::unchanged)]
+     (ptk/reify ::sync-file
+       ptk/UpdateEvent
+       (update [_ state]
+         (if (and (not= file-id library-id)
+                  (nil? asset-type)
+                  (nil? asset-id)
+                  (sync-source-current? state provenance)
+                  (dch/restore-allows-commit? state file-id (::dch/derived-from provenance)))
+           (do (vreset! synced-at (dm/get-in state [:files library-id :synced-at]))
+               (d/update-in-when state [:files library-id] assoc :synced-at (ct/now)))
+           state))
 
-     ptk/WatchEvent
-     (watch [it state _]
-       (when (and (some? file-id) (some? library-id)) ; Prevent race conditions while navigating out of the file
-         (log/info :msg "SYNC-FILE"
-                   :file (debug-pretty-file file-id state)
-                   :library (debug-pretty-file library-id state)
-                   :asset-type asset-type
-                   :asset-id asset-id
-                   :undo-group undo-group)
-         (let [ldata           (dsh/lookup-file-data state file-id)
-               libraries       (dsh/lookup-libraries state)
-               current-file-id (:current-file-id state)
+       ptk/WatchEvent
+       (watch [it state stream]
+         (when (and (some? file-id) (some? library-id)
+                    (sync-source-current? state provenance)
+                    (dch/restore-allows-commit? state file-id (::dch/derived-from provenance)))
+           (let [tx              (dm/get-in state [:workspace-undo :transaction])
+                 ;; The sync, text re-measure and layout share a local undo group.
+                 ;; Inside an undo transaction (color and typography edits)
+                 ;; the group is the transaction's, so the edit and its sync
+                 ;; undo and roll back together
+                 undo-group      (or undo-group (:undo-group tx) (:commit-group tx) (uuid/next))
 
-               changes         (cll/generate-sync-file-changes
-                                (pcb/empty-changes it)
-                                undo-group
-                                asset-type
-                                file-id
-                                asset-id
-                                library-id
-                                libraries
-                                current-file-id)
+                 _               (log/info :msg "SYNC-FILE"
+                                           :file (debug-pretty-file file-id state)
+                                           :library (debug-pretty-file library-id state)
+                                           :asset-type asset-type
+                                           :asset-id asset-id
+                                           :undo-group undo-group)
 
-               find-frames     (fn [change]
-                                 (->> (ch/frames-changed ldata change)
-                                      (map #(assoc %1 :page-id (:page-id change)))))
+                 ldata           (dsh/lookup-file-data state file-id)
+                 libraries       (dsh/lookup-libraries state)
+                 current-file-id (:current-file-id state)
 
-               updated-frames  (->> changes
-                                    :redo-changes
-                                    (mapcat find-frames)
-                                    distinct)
+                 ;; the components of the file the sync changes are synced
+                 ;; too, until none is left, in one commit
+                 {:keys [changes changed-ids]}
+                 (cll/generate-sync-file-cascade (pcb/empty-changes it)
+                                                 undo-group
+                                                 asset-type
+                                                 file-id
+                                                 asset-id
+                                                 library-id
+                                                 libraries
+                                                 current-file-id)
 
-               pending-ids     (sync-file-pending-ids file-id changes)
+                 changes         (fix-font-variants changes)
 
-               frontend-sync
-               (sync-file-frontend-events
-                file-id changes updated-frames undo-group)]
+                 updated-frames  (dwmp/changed-frames ldata changes)
 
-           (log/debug :msg "SYNC-FILE finished" :js/rchanges (log-changes
-                                                              (:redo-changes changes)
-                                                              ldata))
-           (rx/concat
-            ;; Keep the sync pending until its layout work starts.
-            (wrf/with-pending :sync-file pending-ids frontend-sync)
+                 pending-ids     (dwmp/sync-file-pending-ids file-id changes)
 
-            (when (not= file-id library-id)
-              ;; When we have just updated the library file, give some time for the
-              ;; update to finish, before marking this file as synced.
-              ;; TODO: look for a more precise way of syncing this.
-              ;; Maybe by using the stream (second argument passed to watch)
-              ;; to wait for the corresponding changes-committed and then proceed
-              ;; with the :update-file-library-sync-status mutation.
-              (rx/concat (rx/timer 3000)
-                         (rp/cmd! :update-file-library-sync-status
-                                  {:file-id file-id
-                                   :library-id library-id}))))))))))
+                 current-page-id (when (= current-file-id file-id) (:current-page-id state))
+                 consumer-base   (when (and current-file-id (not= file-id current-file-id))
+                                   (dch/get-commit-context state current-file-id))
+
+                 commit-changes  (cond-> (merge changes
+                                                (select-keys provenance [::dch/derived-from ::dch/undo-origin])
+                                                {:file-id file-id})
+                                   (not= file-id library-id)
+                                   (assoc ::dch/undo-dependencies #{library-id})
+
+                                   (::cll/component-sync (meta changes))
+                                   (merge (select-keys provenance [:revision-undo-group])
+                                          {:revision-tags #{:derived/component-sync}}))
+
+                 refused         (volatile! false)
+                 frontend-sync   (rx/of
+                                  (set-updating-library false)
+                                  (ntf/hide {:tag :sync-dialog})
+                                  (when (seq (:redo-changes changes))
+                                    (dwmp/commit-with-follow-up
+                                     commit-changes
+                                     (fn [commit]
+                                       (rx/concat
+                                        (sync-file-follow-up
+                                         commit updated-frames current-page-id
+                                         (dsh/lookup-page-objects state file-id current-page-id)
+                                         (features/active-feature? state "render-wasm/v1"))
+                                        ;; Copies in the open file also depend on
+                                        ;; the components changed by this cascade.
+                                        (when (and consumer-base (seq changed-ids))
+                                          (let [provenance (assoc (select-keys commit [:revision-undo-group])
+                                                                  ::source-context (::dch/context commit)
+                                                                  ::dch/derived-from consumer-base
+                                                                  ::dch/undo-origin (:undo-group commit))]
+                                            (rx/of (sync-file current-file-id file-id :components
+                                                              changed-ids undo-group provenance))))))
+                                     (fn []
+                                       (vreset! refused true)
+                                       (rx/empty)))))]
+
+             (log/debug :msg "SYNC-FILE finished" :js/rchanges (log-changes
+                                                                (:redo-changes changes)
+                                                                ldata))
+             (cond->> (wrf/with-pending :sync-file pending-ids frontend-sync)
+               (and (not= file-id library-id) (nil? asset-type) (nil? asset-id))
+               ;; Subscribe to rejection before the sync emits any commits.
+               ;; Start the flush timer only after those events are emitted.
+               (rx/connect
+                (fn [frontend-s]
+                  (rx/merge
+                   (sync-save-events stream frontend-s
+                                     {:file-id file-id
+                                      :library-id library-id
+                                      :file-vern (:vern (dsh/lookup-file state file-id))
+                                      :undo-group undo-group
+                                      :refused refused
+                                      :restore-at (get-in state [:files library-id ::dps/restored-library-at])
+                                      :synced-at @synced-at})
+                   frontend-s)))))))))))
 
 
 ;; FIXME: the data should be set on the backend for clock consistency
@@ -1301,6 +1595,67 @@
        (when (> (:modified-at library) sync-date)
          (ctf/used-assets-changed-since file-data library sync-date))))))
 
+(defn- restored-sync-check?
+  [library ignore-until]
+  (when-let [restore-at (::dps/restored-library-at library)]
+    (or (nil? ignore-until) (> restore-at ignore-until))))
+
+(defn- sync-writes?
+  [libraries file-id library-id asset-type asset-id]
+  (seq (:redo-changes
+        (cll/generate-sync-file-changes (pcb/empty-changes) nil asset-type file-id
+                                        asset-id library-id libraries file-id true))))
+
+(defn- uses-library-assets?
+  [file-data library-id]
+  (some #(or (ctk/uses-library-components? % library-id)
+             (cts/uses-library-colors? % library-id)
+             (ctt/uses-library-typographies? % library-id))
+        (mapcat ctn/shapes-seq (ctf/containers-seq file-data))))
+
+(defn- get-restored-sync-candidates
+  [file-data {:keys [id data]}]
+  (let [{:keys [colors typographies]} data]
+    (for [container (ctf/containers-seq file-data)
+          shape (ctn/shapes-seq container)
+          [asset-type asset-id]
+          (concat (when (ctk/uses-library-components? shape id)
+                    [[:component (:component-id shape)]])
+                  (map #(vector :color %) (ctl/get-color-ids-to-sync shape id colors))
+                  (map #(vector :typography %) (clla/get-typography-ids-to-sync shape id typographies)))]
+      {:asset-type asset-type
+       :asset-id asset-id
+       :shape-id (:id shape)
+       :container-id (:id container)})))
+
+(defn get-library-sync-assets
+  "List used assets to offer for sync. After a live restore, consider older
+   definitions and missing assets whose references would be detached."
+  [libraries file-data library ignore-until]
+  (if (restored-sync-check? library ignore-until)
+    (let [file-id    (:id file-data)
+          library-id (:id library)
+          libraries  (assoc-in libraries [file-id :data] file-data)]
+      (sequence
+       (comp (d/distinct-xf (juxt :asset-type :asset-id))
+             (filter (fn [{:keys [asset-type asset-id]}]
+                       (or (not= :component asset-type)
+                           (sync-writes? libraries file-id library-id :components asset-id)))))
+       (get-restored-sync-candidates file-data library)))
+    (assets-need-sync library file-data ignore-until)))
+
+(defn update-libraries
+  "Sync the file `file-id` from each library of `library-ids`, then
+  propagate the file's tokens, so that its copies take the token values
+  of the file's token status, not the library's."
+  [file-id library-ids]
+  (ptk/reify ::update-libraries
+    ptk/WatchEvent
+    (watch [_ _ _]
+      (rx/concat
+       (rx/from (map #(sync-file file-id %) library-ids))
+       (rx/of (dwtp/propagate-workspace-tokens))))))
+
 (defn notify-sync-file
   "Notify the user that there are updates in the libraries used by the
    current file, and ask if he wants to update them now."
@@ -1317,11 +1672,14 @@
             libraries-need-sync
             (->> (vals (get state :files))
                  (filter #(= (:library-of %) file-id))
-                 (filter #(seq (assets-need-sync % file-data ignore-until))))]
+                 (filter (fn [library]
+                           (if (restored-sync-check? library ignore-until)
+                             (uses-library-assets? file-data (:id library))
+                             (seq (assets-need-sync library file-data ignore-until))))))]
 
         (if-not (and (:can-edit permissions)
                      (seq libraries-need-sync))
-          ;; Fast path: no libraries need sync based on timestamps
+          ;; No candidate libraries to check for actual changes.
           (rx/empty)
 
           ;; Defer the expensive change generation check to avoid blocking the UI.
@@ -1331,32 +1689,19 @@
                          ;; This runs asynchronously on the next tick.
                          ;; Filter libraries to only those that would produce actual sync changes.
                          (let [libraries (dsh/lookup-libraries state)]
-                           (filter (fn [library]
-                                     (seq (:redo-changes
-                                           (cll/generate-sync-file-changes
-                                            (pcb/empty-changes)
-                                            nil
-                                            nil
-                                            file-id
-                                            nil
-                                            (:id library)
-                                            libraries
-                                            file-id
-                                            true))))
-                                   libraries-need-sync))))
+                           (filterv (fn [library]
+                                      (if (restored-sync-check? library ignore-until)
+                                        (seq (get-library-sync-assets libraries file-data library ignore-until))
+                                        (sync-writes? libraries file-id (:id library) nil nil)))
+                                    libraries-need-sync))))
                (rx/filter seq)
                (rx/map (fn [libraries-with-changes]
                          (let [do-more-info
                                #(modal/show! :libraries-dialog {:starting-tab "updates" :file-id file-id})
 
                                do-update
-                               #(do (apply st/emit! (map (fn [library]
-                                                           (sync-file file-id (:id library)))
-                                                         libraries-with-changes))
-                                    ;; Launch a local tokens propagation, so that the copies have the token values
-                                    ;; with the local tokens status, not the one coming from the external library.
-                                    (st/emit! (dwtp/propagate-workspace-tokens))
-                                    (st/emit! (ntf/hide)))
+                               #(st/emit! (update-libraries file-id (map :id libraries-with-changes))
+                                          (ntf/hide))
 
                                do-dismiss
                                #(st/emit! ignore-sync (ntf/hide))]
@@ -1372,44 +1717,107 @@
                                      :callback do-update}
                             :tag :sync-dialog))))))))))
 
-(defn touch-component
-  "Update the modified-at attribute of the component to now"
-  [id]
-  (dm/assert!
-   "expected valid uuid for `id`"
-   (uuid? id))
-  (ptk/reify ::touch-component
-    cljs.core/IDeref
-    (-deref [_] [id])
+(defn touch-components
+  "Update the modified-at attribute of the components `ids` of the file
+  `file-id` (the open one when nil) to now, in a single commit. `context`
+  is the state of the edit it follows, if any (`dch/get-commit-context`)."
+  ([ids] (touch-components ids nil nil nil))
+  ([ids file-id revision-undo-group context]
+   (dm/assert!
+    "expected a collection of uuids for `ids`"
+    (every? uuid? ids))
+   (ptk/reify ::touch-components
+     cljs.core/IDeref
+     (-deref [_] (map #(vector % file-id) ids))
 
+     ptk/WatchEvent
+     (watch [it state _]
+       (let [file-id (or file-id (:current-file-id state))]
+         (when (dch/restore-allows-commit? state file-id context)
+           (let [data    (dsh/lookup-file-data state file-id)
+                 now     (ct/now)
+                 changes (reduce (fn [changes id] (pcb/touch-component changes id now))
+                                 (-> (pcb/empty-changes it)
+                                     (pcb/with-library-data data))
+                                 ids)]
+             (when (seq (:redo-changes changes))
+               (rx/of (dch/commit-changes {:origin it
+                                           :file-id file-id
+                                           :redo-changes (:redo-changes changes)
+                                           :undo-changes []
+                                           :save-undo? false
+                                           :revision-tags #{:derived/touch-component}
+                                           :revision-undo-group revision-undo-group
+                                           ::dch/derived-from context
+                                           ;; Follows an already applied change, including undo/redo.
+                                           :ignore-save-lock true}))))))))))
+
+(defn- persist-shared-component-thumbnails
+  "Update the thumbnails of `components`, a coll of [component-id file-id],
+  when their file is a shared library, so the files that use it see them.
+  The workspace renders its own stale thumbnails when it shows them."
+  [components]
+  (ptk/reify ::persist-shared-component-thumbnails
     ptk/WatchEvent
-    (watch [it state _]
-      (let [data    (dsh/lookup-file-data state)
-            changes (-> (pcb/empty-changes it)
-                        (pcb/with-library-data data)
-                        (pcb/update-component id #(assoc % :modified-at (ct/now))))]
-        (rx/of (dch/commit-changes {:origin it
-                                    :redo-changes (:redo-changes changes)
-                                    :undo-changes []
-                                    :save-undo? false}))))))
+    (watch [_ state _]
+      (let [shared? (fn [[_ file-id]] (:is-shared (dsh/lookup-file state file-id)))]
+        (when-let [components (seq (filter shared? components))]
+          (rx/of (update-component-thumbnails components)))))))
 
-(defn component-changed
-  "Notify that the component with the given id has changed, so it needs to be updated
-   in the current file and in the copies. And also update its thumbnails."
-  [component-id file-id undo-group]
-  (ptk/reify ::component-changed
-    cljs.core/IDeref
-    (-deref [_] [component-id file-id])
+(defn components-changed
+  "Mark the components `component-ids`, a set, modified and sync their copies
+   in the open file and their library as one action. The component watcher
+   also updates thumbnails."
+  ([component-ids file-id undo-group]
+   (components-changed component-ids file-id undo-group undo-group))
+  ([component-ids file-id undo-group revision-undo-group]
+   (components-changed component-ids file-id undo-group revision-undo-group nil))
+  ([component-ids file-id undo-group revision-undo-group provenance]
+   (ptk/reify ::components-changed
+     cljs.core/IDeref
+     (-deref [_] (map #(vector % file-id) component-ids))
 
-    ptk/WatchEvent
-    (watch [_ _ _]
-      (rx/of
-       (touch-component component-id)
-       (launch-component-sync component-id file-id undo-group)))))
+     ptk/WatchEvent
+     (watch [_ _ _]
+       (rx/of
+        (touch-components component-ids file-id revision-undo-group (::source-context provenance))
+        (launch-components-sync component-ids file-id undo-group
+                                (assoc provenance :revision-undo-group revision-undo-group)))))))
+
+(def ^:private propagation-tail-ms
+  "Wait after the work that sets the token values ends, for the commits
+  that follow it: the batch of its last commit, and the geometry the
+  renderer applies after the values."
+  100)
+
+(defn- main-ancestor
+  "The main instance `shape` is or lies inside, through any copies nested in
+  it, or nil."
+  [objects shape]
+  (loop [shape shape]
+    (cond
+      (or (nil? shape) (cfh/root? shape)) nil
+      (ctk/main-instance? shape)          shape
+      :else                               (recur (get objects (:parent-id shape))))))
+
+(defn- moves-whole-mains?
+  "Whether the `changes` of a translation commit, applied on the file
+  `data`, move only shapes outside mains, or whole mains: every shape they
+  move inside a main moves with the main's root."
+  [data changes]
+  (every? (fn [[page-id changes]]
+            (let [objects (dm/get-in data [:pages-index page-id :objects])
+                  ids     (into #{} (map :id) changes)]
+              (every? (fn [id]
+                        (let [main (main-ancestor objects (get objects id))]
+                          (or (nil? main)
+                              (contains? ids (:id main)))))
+                      ids)))
+          (group-by :page-id (filter #(= :mod-obj (:type %)) changes))))
 
 (defn watch-component-changes
   "Watch the state for changes that affect to any main instance. If a change is detected will call
-   component-changed, so changes are immediately propagated to the component and copies."
+   components-changed, so changes are immediately propagated to the components and copies."
   []
   (ptk/reify ::watch-component-changes
     ptk/WatchEvent
@@ -1419,30 +1827,36 @@
                  (rx/map ptk/type)
                  (rx/filter (fn [event-type]
                               (or (= ::dwpg/finalize-page event-type)
+                                  (= ::dw/initialize-workspace event-type)
+                                  (= ::dw/finalize-workspace event-type)
                                   (= ::watch-component-changes event-type)))))
-            workspace-data-s
-            (->> (rx/from-atom refs/workspace-data {:emit-current-value? true})
-                 (rx/share))
 
-            ;; Pair every commit with the file data right before it
-            ;; (so deleted shapes still exist when we inspect the change).
-            workspace-buffer-s
-            (->> (rx/concat
-                  (rx/take 1 workspace-data-s)
-                  workspace-data-s)
-                 (rx/buffer 2 1)
-                 (rx/map first))
+            ;; the flag (or WASM) turns on the thumbnails of components
+            thumbnails?
+            (or (contains? cf/flags :component-thumbnails)
+                (features/active-feature? state "render-wasm/v1"))
 
-            ;; Barriers open before async inspection and close after detection.
+            ;; Barriers cover detection and the derived work of each commit.
+            ;; Every local commit opens one, so a wait covers the watcher's
+            ;; decision for any commit: sync, only touch, or drop.
             pending-sync-barriers* (atom #{})
 
             start-sync-barrier
-            (fn [{:keys [file-id save-undo?] :as event}]
-              (let [task (when (and save-undo? (uuid? file-id))
-                           (wrf/start! :sync-file [file-id]))]
+            (fn [{:keys [commit old-data]}]
+              (let [file-id (:file-id commit)
+                    task    (when (uuid? file-id) (wrf/start! :sync-file [file-id]))
+                    source  (::dch/context commit)
+                    state   @st/state
+                    current (:current-file-id state)
+                    targets (when source
+                              (cond-> {file-id source}
+                                (and current (not= current file-id))
+                                (assoc current (dch/get-commit-context state current))))]
                 (when task
                   (swap! pending-sync-barriers* conj task))
-                [event task]))
+                [(cond-> commit
+                   source (assoc ::source-context source ::target-contexts targets))
+                 task old-data]))
 
             finish-sync-barrier!
             (fn [task]
@@ -1450,96 +1864,233 @@
                 (wrf/finish! task)
                 (swap! pending-sync-barriers* disj task)))
 
-            commits-s
+            local-commits-s
             (->> stream
-                 (rx/filter dch/commit?)
+                 (rx/filter dch/changes-recorded?)
                  (rx/map deref)
-                 (rx/filter #(= :local (:source %)))
-                 ;; Translation commits never propagate component changes.
-                 (rx/filter (complement :translation?))
-                 ;; Derived / corrective commits (font-load selrect fix,
-                 ;; position-data regen) are not user component edits.
-                 (rx/filter (complement :skip-component-sync?))
+                 (rx/filter #(= :local (get-in % [:commit :source])))
                  ;; Keep waits pending while component changes are checked.
                  (rx/map start-sync-barrier)
-                 (rx/observe-on :async))
+                 (rx/share))
 
-            get-component-events
-            (fn [[event old-data]]
-              (let [{:keys [file-id changes save-undo? undo-group]} event
-                    changed-components
+            ;; A translation commit that moves whole mains changes no
+            ;; component; one that moves a shape inside a main does. Derived /
+            ;; corrective commits (font-load selrect fix, position-data regen)
+            ;; are not user component edits.
+            dropped-commit?
+            (fn [[{:keys [translation? skip-component-sync? changes]} _ old-data]]
+              (or skip-component-sync?
+                  (and translation?
+                       (moves-whole-mains? old-data changes))))
+
+            dropped-commits-s
+            (->> local-commits-s
+                 (rx/filter dropped-commit?)
+                 (rx/tap (comp finish-sync-barrier! second))
+                 (rx/ignore))
+
+            commits-s
+            (->> local-commits-s
+                 (rx/filter (complement dropped-commit?))
+                 (rx/share))
+
+            get-component-changes
+            (fn [old-data {:keys [file-id changes save-undo? undo-group tags] :as commit}]
+              (let [changed-components
                     (when (and old-data
-                               (or (nil? file-id) (= file-id (:id old-data))))
+                               (= file-id (:current-file-id state) (:id old-data)))
                       (into #{}
                             (mapcat (partial ch/components-changed old-data))
-                            changes))]
+                            changes))
+                    provenance          (select-keys commit [::source-context ::target-contexts])
+                    revision-undo-group (get commit :revision-undo-group undo-group)]
                 (cond
                   (empty? changed-components)
-                  (rx/empty)
+                  nil
+
+                  ;; The propagation already updated the copies, undoable or not
+                  (contains? tags :token-propagation)
+                  (map #(vector [::propagated-component-changed % (:id old-data) nil provenance]
+                                revision-undo-group)
+                       changed-components)
 
                   save-undo?
                   (do
                     (log/info :hint "detected component changes"
                               :ids (map str changed-components)
                               :undo-group undo-group)
-                    (->> (rx/from changed-components)
-                         (rx/map #(component-changed
-                                   % (:id old-data) undo-group))))
+                    [[[::components-changed changed-components (:id old-data) undo-group provenance]
+                      revision-undo-group]])
 
                   :else
                   ;; Undos only bump :modified-at.
-                  (->> (rx/from changed-components)
-                       (rx/map touch-component)))))
+                  (map #(vector [::touch-components % file-id nil provenance] revision-undo-group)
+                       changed-components))))
+
+            get-component-events
+            (fn [components]
+              (->> components
+                   (map (fn [[[type id file-id undo-group provenance] revision-undo-group]]
+                          (case type
+                            ::components-changed
+                            (components-changed id file-id undo-group revision-undo-group provenance)
+                            ::propagated-component-changed
+                            (ptk/data-event ::propagated-component-changed
+                                            [id file-id (::source-context provenance) revision-undo-group]))))
+                   (rx/from)))
+
+            ;; One touch for all the components that share the file, the
+            ;; source state and the undo group
+            get-touch-events
+            (fn [components]
+              (->> components
+                   (group-by (fn [[[_ _ file-id _ provenance] revision-undo-group]]
+                               [file-id (::source-context provenance) revision-undo-group]))
+                   (map (fn [[[file-id context revision-undo-group] entries]]
+                          (touch-components (into #{} (map (comp second first)) entries)
+                                            file-id revision-undo-group context)))
+                   (rx/from)))
+
+            with-sync-barriers
+            (fn [events tasks]
+              (->> (rx/concat events
+                              ;; Hold the barrier through derived layout dispatch.
+                              (->> (rx/of nil) (rx/observe-on :async) (rx/ignore)))
+                   (rx/finalize #(run! finish-sync-barrier! tasks))))
+
+            touch-only?
+            (fn [[{:keys [save-undo? tags]}]]
+              (and (not save-undo?) (not (contains? tags :token-propagation))))
+
+            touches-s
+            (->> commits-s (rx/filter touch-only?) (rx/share))
 
             component-events-s
-            (->> commits-s
-                 (rx/with-latest-from workspace-buffer-s)
-                 (rx/mapcat
-                  (fn [[[event task] old-data]]
-                    (->> (get-component-events [event old-data])
-                         (rx/finalize #(finish-sync-barrier! task)))))
-                 ;; Close barriers left behind when the page shuts down.
-                 (rx/finalize #(wrf/finish-tasks! @pending-sync-barriers*))
+            (->> (rx/merge
+                  ;; Sync immediately, before the next edit changes the base.
+                  (->> commits-s
+                       (rx/filter (complement touch-only?))
+                       (rx/merge-map
+                        (fn [[commit task old-data]]
+                          (with-sync-barriers
+                            (get-component-events (get-component-changes old-data commit))
+                            [task]))))
+                  ;; Undo/redo and other touch-only edits can share a timestamp
+                  ;; bump. Keep their barriers and never merge different bases.
+                  (->> touches-s
+                       (rx/buffer-until (rx/debounce 0 touches-s))
+                       (rx/merge-map
+                        (fn [batch]
+                          (let [groups (->> batch
+                                            (mapcat (fn [[commit _ old-data]]
+                                                      (get-component-changes old-data commit)))
+                                            (reduce (fn [groups [key group]]
+                                                      (assoc groups key (when (= group (get groups key group)) group)))
+                                                    (d/ordered-map)))]
+                            (with-sync-barriers (get-touch-events groups) (map second batch)))))))
                  (rx/share))
 
             notifier-s
             (->> component-events-s
                  (rx/debounce 5000)
-                 (rx/tap #(log/trc :hint "buffer initialized")))]
+                 (rx/tap #(log/trc :hint "buffer initialized")))
 
-        (when (or (contains? cf/flags :component-thumbnails)
-                  (features/active-feature? state "render-wasm/v1"))
-          (->> (rx/merge
-                component-events-s
+            ;; A rollback is a rebase, not a commit: no component change
+            ;; is detected, so the thumbnails of the mains it reverted are
+            ;; rendered and uploaded here, each rebase checked against the
+            ;; file data right before it
+            rolled-back-thumbnails-s
+            (->> stream
+                 (rx/filter (ptk/type? ::dch/rebase-commits))
+                 (rx/map deref)
+                 (rx/filter (complement :failed))
+                 ;; Its own data pairing: `workspace-data-s` is shared and
+                 ;; does not replay the current data to a late subscriber
+                 (rx/with-latest-from
+                   (->> (rx/from-atom refs/workspace-data {:emit-current-value? true})
+                        (rx/concat (rx/of nil))
+                        (rx/buffer 2 1)
+                        (rx/map first)))
+                 (rx/mapcat
+                  (fn [[{:keys [file-id changes]} old-data]]
+                    (let [ids (when (= file-id (:id old-data))
+                                (into #{} (mapcat (partial ch/components-changed old-data)) changes))]
+                      (if (seq ids)
+                        (rx/of (update-component-thumbnails (map #(vector % file-id) ids)))
+                        (rx/empty))))))]
 
-                ;; WASM only: render the thumbnail on every component
-                ;; change so single edits (fill, etc.) update instantly.
-                ;; Non-WASM persists on every render, so it stays on the
-                ;; debounced path below to avoid per-edit backend posts.
-                (if (features/active-feature? state "render-wasm/v1")
-                  (->> component-events-s
-                       (rx/filter (ptk/type? ::component-changed))
-                       (rx/map deref)
-                       (rx/map render-component-thumbnail-event))
-                  (rx/empty))
+        (->> (rx/merge
+              dropped-commits-s
+              component-events-s
 
-                ;; Persist to the server in batches, 5s after the user
-                ;; goes idle.
-                (->> component-events-s
-                     (rx/filter (ptk/type? ::component-changed))
-                     (rx/map deref)
-                     (rx/buffer-until notifier-s)
-                     (rx/mapcat #(into #{} %))
-                     (rx/map (fn [[component-id file-id]]
-                               (update-component-thumbnail component-id file-id))))
+              ;; Components changed by a token propagation are marked as
+              ;; modified once, when the propagation finishes, or when the
+              ;; page check or the drain is done with a page.
+              (->> component-events-s
+                   (rx/filter (ptk/type? ::propagated-component-changed))
+                   (rx/map deref)
+                   (rx/buffer-until
+                    (->> stream
+                         (rx/filter #(contains? #{::dwtp/propagation-finished
+                                                  ::dwtc/tokens-ready
+                                                  ::dwtd/page-applied}
+                                                (ptk/type %)))
+                         (rx/delay propagation-tail-ms)))
+                   (rx/filter seq)
+                   (rx/mapcat (fn [changed]
+                                (let [state @st/state
+                                      valid (filter (fn [[_ file-id context]]
+                                                      (dch/restore-allows-commit? state file-id context))
+                                                    changed)]
+                                  (->> (group-by (fn [[_ file-id context]] [file-id context]) valid)
+                                       (mapcat (fn [[[file-id context] entries]]
+                                                 (let [ids    (into #{} (map first) entries)
+                                                       groups (into #{} (map #(nth % 3)) entries)
+                                                       group  (when (= 1 (count groups)) (first groups))]
+                                                   (cond-> [(touch-components ids file-id group context)]
+                                                     thumbnails?
+                                                     (conj (persist-shared-component-thumbnails
+                                                            (map #(vector % file-id) ids)))))))
+                                       (rx/from))))))
 
-                ;; Undo/redo emit touch-component instead.
-                (->> component-events-s
-                     (rx/filter (ptk/type? ::touch-component))
-                     (rx/map deref)
-                     (rx/map render-component-thumbnail-event)))
+              ;; the thumbnails of components, apart from their sync
+              (if thumbnails?
+                (rx/merge
 
-               (rx/take-until stopper-s)))))))
+                 ;; WASM only: render the thumbnail on every component
+                 ;; change so single edits (fill, etc.) update without waiting
+                 ;; for the 5 s idle upload.
+                 ;; Non-WASM persists on every render, so it stays on the
+                 ;; debounced path below to avoid per-edit backend posts.
+                 (if (features/active-feature? state "render-wasm/v1")
+                   (rx/merge
+                    (->> component-events-s
+                         (rx/filter (ptk/type? ::components-changed))
+                         (rx/mapcat (comp rx/from deref))
+                         (rx/map render-component-thumbnail-event))
+                    ;; Shows the thumbnails the worker renders
+                    (dwt.wasm/component-thumbnail-events))
+                   (rx/empty))
+
+                 ;; Persist to the server in batches, 5s after the user
+                 ;; goes idle.
+                 (->> component-events-s
+                      (rx/filter (ptk/type? ::components-changed))
+                      (rx/mapcat (comp rx/from deref))
+                      (rx/buffer-until notifier-s)
+                      (rx/map #(update-component-thumbnails (into #{} %))))
+
+                 ;; Undo/redo emit touch-components instead.
+                 (->> component-events-s
+                      (rx/filter (ptk/type? ::touch-components))
+                      (rx/mapcat (comp rx/from deref))
+                      (rx/map render-component-thumbnail-event))
+
+                 rolled-back-thumbnails-s)
+                (rx/empty)))
+
+             (rx/take-until stopper-s)
+             (rx/finalize #(wrf/finish-tasks! @pending-sync-barriers*)))))))
 
 (defn sync-tokens-status-with-lib
   []
@@ -1582,6 +2133,17 @@
              (rx/map (fn [_] (sync-tokens-status-with-lib)))
              (rx/take-until stopper-s))))))
 
+(defn watch-library-changes
+  "Starts the watchers that propagate edits of the file's library while a page
+  is open: component changes to the copies, token changes to the tokens
+  status. They stop when the page is finalized."
+  []
+  (ptk/reify ::watch-library-changes
+    ptk/WatchEvent
+    (watch [_ _ _]
+      (rx/of (watch-component-changes)
+             (watch-token-changes)))))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Backend interactions
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -1618,33 +2180,67 @@
 ;; --- Link and unlink Files
 
 (defn libraries-fetched
-  [file-id libraries]
+  [file-id load-id libraries]
   (ptk/reify ::libraries-fetched
     ptk/UpdateEvent
     (update [_ state]
-      (update state :files merge
-              (->> libraries
-                   (map #(assoc % :library-of file-id))
-                   (d/index-by :id))))))
-
+      (if (and (= file-id (:current-file-id state))
+               (= load-id (:workspace-load-id state)))
+        (update state :files
+                (fn [files]
+                  (reduce (fn [files {:keys [id] :as library}]
+                            (let [known (get files id)]
+                              (if (and (= file-id (:library-of known))
+                                       (= load-id (first (:library-link-id known))))
+                                files
+                                (assoc files id (assoc library :library-of file-id)))))
+                          files
+                          libraries)))
+        state))))
 
 (defn- load-library-file
-  [file-id library-id]
-  (ptk/reify ::load-library-file
-    ptk/WatchEvent
-    (watch [_ state _]
-      (let [features (get state :features)]
-        (rx/merge
-         (->> (rp/cmd! :get-file {:id library-id :features features})
-              (rx/merge-map fpmap/resolve-file)
-              (rx/mapcat (fn [file]
-                           (rx/of
-                            (libraries-fetched file-id [file])))))
-         (->> (rp/cmd! :get-file-object-thumbnails {:file-id library-id :tag "component"})
-              (rx/map (fn [thumbnails]
-                        (fn [state]
-                          (update state :thumbnails merge
-                                  (d/update-vals thumbnails (fn [uri] {:uri uri :rendered-at nil}))))))))))))
+  "Loads a library of `file-id`. `indirect?` tells whether it is there
+  only because another library uses it, like the flag the libraries
+  fetched when the workspace opens carry."
+  [file-id library-id load-id indirect?]
+  (let [link-id  [load-id (uuid/next)]
+        current? #(and (= file-id (:current-file-id %))
+                       (= load-id (:workspace-load-id %)))]
+    (ptk/reify ::load-library-file
+      ptk/UpdateEvent
+      (update [_ state]
+        (if (current? state)
+          (update-in state [:files library-id]
+                     (fn [known]
+                       (let [known (if (and (= file-id (:library-of known))
+                                            (= load-id (first (:library-link-id known))))
+                                     known
+                                     {:id library-id :library-link-id link-id})]
+                         (assoc known :library-of file-id
+                                :is-indirect (and indirect? (not (false? (:is-indirect known))))))))
+          state))
+      ptk/WatchEvent
+      (watch [_ state _]
+        (when (current? state)
+          (let [features (get state :features)
+                scope    {:library-consumer file-id :load-id load-id
+                          :library-link-id (get-in state [:files library-id :library-link-id])}
+                linked?  #(dps/library-link-current? % library-id scope)]
+            (rx/merge
+             (->> (rp/cmd! :get-file {:id library-id :features features})
+                  (rx/merge-map fpmap/resolve-file)
+                  (rx/map (partial dps/linked-library-loaded scope))
+                  (rx/catch (fn [cause]
+                              (rx/of (ptk/reify ::load-linked-library-error
+                                       ptk/WatchEvent
+                                       (watch [_ state _]
+                                         (if (linked? state) (rx/throw cause) (rx/empty))))))))
+             (->> (rp/cmd! :get-file-object-thumbnails {:file-id library-id :tag "component"})
+                  (rx/map (fn [thumbnails]
+                            (fn [state]
+                              (if (linked? state)
+                                (ptk/update (library-thumbnails-fetched thumbnails) state)
+                                state))))))))))))
 
 (defn link-file-to-library
   [file-id library-id]
@@ -1658,8 +2254,10 @@
     ptk/WatchEvent
     (watch [_ state _]
       (let [libraries        (:shared-files state)
+            load-id          (:workspace-load-id state)
             library          (get libraries library-id)
             variants-count   (-> library :library-summary :variants count)
+            tokens-count     (or (-> library :library-summary :tokens-count) 0)
 
             loaded-libraries (->> (dsh/lookup-libraries state)
                                   (remove (fn [[_ lib]]
@@ -1673,61 +2271,121 @@
                               (as-> libraries-to-load $
                                 (remove loaded-libraries $)
                                 (conj $ library-id)
-                                (map #(load-library-file file-id %) $))))
+                                (map #(load-library-file file-id % load-id (not= % library-id)) $))))
               (rx/catch (fn [cause]
                           (let [error (ex-data cause)]
                             (if (= (:code error) :circular-library-reference)
                               (rx/of (ntf/error (tr "errors.circular-library-reference")))
                               (rx/throw cause))))))
          (rx/of (ptk/reify ::link-file-to-library-finished))
-         (when (pos? variants-count)
+         (when (or (pos? variants-count) (pos? tokens-count))
            (->> (rp/cmd! :get-library-usage {:file-id library-id})
-                (rx/map (fn [library-usage]
-                          (ev/event {::ev/name "link-file-to-library-variants"
-                                     :file-id file-id
-                                     :library-id library-id
-                                     :variants-count variants-count
-                                     :library-used-in (:used-in library-usage)}))))))))))
+                (rx/mapcat (fn [library-usage]
+                             (let [used-in (:used-in library-usage)]
+                               (rx/from
+                                (cond-> []
+                                  (pos? variants-count)
+                                  (conj (ev/event {::ev/name "link-file-to-library-variants"
+                                                   :file-id file-id
+                                                   :library-id library-id
+                                                   :variants-count variants-count
+                                                   :library-used-in used-in}))
+
+                                  (pos? tokens-count)
+                                  (conj (ev/event {::ev/name "link-file-to-library-tokens"
+                                                   :file-id file-id
+                                                   :library-id library-id
+                                                   :tokens-count tokens-count
+                                                   :library-used-in used-in}))))))))))))))
 
 (defn cleanup-unlinked-libraries
   "Remove libraries from state that are no longer linked to the given file.
   This is used after unlinking a library to clean up transitive dependencies."
-  [file-id libraries]
+  [file-id load-id link-ids libraries]
   (ptk/reify ::cleanup-unlinked-libraries
     ptk/UpdateEvent
     (update [_ state]
-      (let [linked-ids (into #{} (map :id) libraries)]
-        (update state :files
-                (fn [files]
-                  (reduce-kv
-                   (fn [acc id file]
-                     (if (and (= (:library-of file) file-id)
-                              (not (contains? linked-ids id))
-                              (not= id file-id))
-                       (dissoc acc id)
-                       acc))
-                   files
-                   files)))))))
+      (if (and (= file-id (:current-file-id state))
+               (= load-id (:workspace-load-id state)))
+        (let [linked-ids (into #{} (map :id) libraries)]
+          (update state :files
+                  (fn [files]
+                    (reduce-kv
+                     (fn [acc id file]
+                       (if (and (= (:library-of file) file-id)
+                                (not (contains? linked-ids id))
+                                (not= id file-id)
+                                (contains? link-ids id)
+                                (= (get link-ids id) (:library-link-id file)))
+                         (dissoc acc id)
+                         acc))
+                     files
+                     files))))
+        state))))
 
 
 (defn unlink-file-from-library
-  [file-id library-id]
-  (ptk/reify ::detach-library
-    ev/Event
-    (-data [_]
-      {::ev/name "detach-library"
-       :file-id file-id
-       :library-id library-id})
+  [file-id library-id & [scope]]
+  (let [detached? (volatile! false)]
+    (ptk/reify ::detach-library
+      ev/Event
+      (-data [_]
+        {::ev/name "detach-library"
+         :file-id file-id
+         :library-id library-id})
 
-    ptk/UpdateEvent
-    (update [_ state]
-      (update state :files dissoc library-id))
+      ptk/UpdateEvent
+      (update [_ state]
+        (if (or (nil? scope) (dps/library-link-current? state library-id scope))
+          (do (vreset! detached? true)
+              (update state :files dissoc library-id))
+          state))
 
-    ptk/WatchEvent
-    (watch [_ _ _]
-      ;; Unlink the library, then fetch the current list of linked libraries
-      ;; and remove any that are no longer linked (e.g., transitive dependencies)
-      (->> (rp/cmd! :unlink-file-from-library {:file-id file-id :library-id library-id})
-           (rx/mapcat (fn [_]
-                        (rp/cmd! :get-file-libraries {:file-id file-id})))
-           (rx/map (partial cleanup-unlinked-libraries file-id))))))
+      ptk/WatchEvent
+      (watch [_ state _]
+        (when @detached?
+          ;; Only remove dependencies that still have the links present
+          ;; when unlink started.
+          (let [load-id  (:workspace-load-id state)
+                link-ids (into {}
+                               (keep (fn [[id file]]
+                                       (when (= file-id (:library-of file))
+                                         [id (:library-link-id file)])))
+                               (:files state))]
+            (->> (rp/cmd! :unlink-file-from-library {:file-id file-id :library-id library-id})
+                 (rx/mapcat (fn [_]
+                              (rp/cmd! :get-file-libraries {:file-id file-id})))
+                 (rx/map (partial cleanup-unlinked-libraries file-id load-id link-ids)))))))))
+
+(defn broken-library-error?
+  "True when `cause` comes from the backend failing to load a library
+  file. Transport and transient errors (network, gateway, offline,
+  rate limit) do not count, so they never disconnect a library."
+  [cause]
+  (= :server-error (:type (ex-data cause))))
+
+(defn library-load-failed
+  "Handles a library of `file-id` that fails to load, so a single
+  broken library does not break the whole file: a directly connected
+  library is disconnected and the user is told; an indirect one is only
+  dropped from the state."
+  [file-id {:keys [id name is-indirect]} cause & [scope]]
+  (let [current? #(or (nil? scope) (dps/library-link-current? % id scope))]
+    (ptk/reify ::library-load-failed
+      ptk/WatchEvent
+      (watch [_ state _]
+        (when (current? state)
+          (if (broken-library-error? cause)
+            (do
+              (log/error :hint "unable to load library"
+                         :file-id (str file-id)
+                         :library-id (str id)
+                         :cause cause)
+              (if is-indirect
+                (rx/of (ptk/reify ::drop-broken-library
+                         ptk/UpdateEvent
+                         (update [_ state]
+                           (if (current? state) (update state :files dissoc id) state))))
+                (rx/of (unlink-file-from-library file-id id scope)
+                       (ntf/warn (tr "workspace.libraries.broken-library-disconnected" name)))))
+            (rx/throw cause)))))))

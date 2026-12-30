@@ -79,10 +79,35 @@ export class PenpotUtils {
     }
 
     /**
-     * Finds all shapes that matches the given predicate in the given shape tree.
+     * Yields the current page first (if any), then the remaining pages in file order.
+     * Reading file.pages creates a proxy for every page, so defer it until needed.
+     * There is no current page while a file loads or during a page switch.
+     *
+     * @throws Error if no file is open
+     */
+    private static *getPagesInSearchOrder(): IterableIterator<Page> {
+        const file = penpot.currentFile;
+        if (!file) {
+            throw new Error("No file is open");
+        }
+        const currentPage = penpot.currentPage;
+        const currentPageId = currentPage?.id;
+        if (currentPage) {
+            yield currentPage;
+        }
+        for (const page of file.pages) {
+            if (page.id !== currentPageId) {
+                yield page;
+            }
+        }
+    }
+
+    /**
+     * Finds all shapes that match the given predicate in the given shape tree.
      *
      * @param predicate - A function that takes a shape and returns true if it matches the criteria
      * @param root - The root shape to start the search from (if null, searches all pages)
+     * @throws Error if searching all pages and no file is open
      */
     public static findShapes(predicate: (shape: Shape) => boolean, root: Shape | null = null): Shape[] {
         let result = new Array<Shape>();
@@ -106,11 +131,8 @@ export class PenpotUtils {
         };
 
         if (root === null) {
-            const pages = penpot.currentFile?.pages;
-            if (pages) {
-                for (let page of pages) {
-                    walk(page.root);
-                }
+            for (const page of PenpotUtils.getPagesInSearchOrder()) {
+                walk(page.root);
             }
         } else {
             walk(root);
@@ -123,6 +145,7 @@ export class PenpotUtils {
      *
      * @param predicate - A function that takes a shape and returns true if it matches the criteria
      * @param root - The root shape to start the search from (if null, searches all pages)
+     * @throws Error if searching all pages and no file is open
      */
     public static findShape(predicate: (shape: Shape) => boolean, root: Shape | null = null): Shape | null {
         let find = function (shape: Shape | null): Shape | null {
@@ -144,13 +167,10 @@ export class PenpotUtils {
         };
 
         if (root === null) {
-            const pages = penpot.currentFile?.pages;
-            if (pages) {
-                for (let page of pages) {
-                    let result = find(page.root);
-                    if (result) {
-                        return result;
-                    }
+            for (const page of PenpotUtils.getPagesInSearchOrder()) {
+                const result = find(page.root);
+                if (result) {
+                    return result;
                 }
             }
             return null;
@@ -164,9 +184,20 @@ export class PenpotUtils {
      *
      * @param id - The unique ID of the shape to find
      * @returns The shape with the matching ID, or null if not found
+     * @throws Error if no file is open
      */
     public static findShapeById(id: string): Shape | null {
-        return this.findShape((shape) => shape.id === id);
+        for (const page of PenpotUtils.getPagesInSearchOrder()) {
+            try {
+                const shape = page.getShapeById(id);
+                if (shape) {
+                    return shape;
+                }
+            } catch {
+                // ignore errors (e.g. invalid ID format) and continue searching other pages
+            }
+        }
+        return null;
     }
 
     public static findPage(predicate: (page: Page) => boolean): Page | null {
@@ -184,6 +215,25 @@ export class PenpotUtils {
 
     public static getPageByName(name: string): Page | null {
         return this.findPage((page) => page.name.toLowerCase() === name.toLowerCase());
+    }
+
+    /**
+     * Checks whether the new render engine (WebGL, `render-wasm/v1`) draws the open file.
+     * When it returns false, the file renders with the SVG engine.
+     *
+     * @returns true iff the open file has the `render-wasm/v1` feature active
+     * @throws Error if no file is open or the Penpot version does not expose the file features
+     */
+    public static isWasmRenderer(): boolean {
+        const file = penpot.currentFile;
+        if (!file) {
+            throw new Error("No file is open");
+        }
+        const features = file.features;
+        if (!Array.isArray(features)) {
+            throw new Error("This Penpot version does not expose the file features");
+        }
+        return features.includes("render-wasm/v1");
     }
 
     public static getPageForShape(shape: Shape): Page | null {
@@ -539,7 +589,7 @@ export class PenpotUtils {
      * @example
      * // Three button variants differing in Size
      * // Given three main components s, m, l (here: the first three main components on the page)
-     * const [s, m, l] = penpot.currentPage.findAllShapes(sh => sh.isMainComponent()).slice(0, 3) as Board[];
+     * const [s, m, l] = PenpotUtils.findShapes(sh => sh.isComponentMainInstance(), penpot.root).slice(0, 3) as Board[];
      * const container = PenpotUtils.createVariantContainer([
      *   { shape: s, properties: { Size: 'Small' } },
      *   { shape: m, properties: { Size: 'Medium' } },

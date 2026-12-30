@@ -6,7 +6,7 @@
 
 (ns frontend-tests.ui.measures-menu-props-test
   (:require
-   [app.main.ui.workspace.sidebar.options.menus.measures :refer [check-measures-menu-props]]
+   [app.main.ui.workspace.sidebar.options.menus.measures :as measures :refer [check-measures-menu-props]]
    [cljs.test :as t :include-macros true]))
 
 ;; Shared, identical-by-reference props so the comparator only reacts to the
@@ -48,4 +48,30 @@
   (t/testing "re-renders when width changes"
     (t/is (false? (check-measures-menu-props
                    (props base-values)
-                   (props (assoc base-values :width 150)))))))
+                   (props (assoc base-values :width 150))))))
+
+  (t/testing "re-renders when absolute positioning changes but nothing else does"
+    ;; Regression test: toggling static <-> absolute on a flex child must
+    ;; force a re-render so the X/Y inputs enabled/disabled state updates.
+    (t/is (false? (check-measures-menu-props
+                   (props (assoc base-values :layout-item-absolute false))
+                   (props (assoc base-values :layout-item-absolute true))))))
+
+  (t/testing "re-renders when clip content changes but nothing else does"
+    (t/is (false? (check-measures-menu-props
+                   (props (assoc base-values :show-content false))
+                   (props (assoc base-values :show-content true)))))))
+
+(def ^:private type->options @#'measures/type->options)
+(def ^:private xf:mapcat-type->options @#'measures/xf:mapcat-type-to-options)
+
+(t/deftest type-to-options-supports-legacy-image
+  (t/is (= #{:size :position :rotation :radius} (type->options :image))
+        "legacy image shapes get the same options as rectangles")
+  (t/is (thrown? js/Error (type->options :unknown-type))
+        "an unknown shape type still reports the bug"))
+
+(t/deftest multiple-selection-supports-legacy-image
+  (t/is (= #{:size :position :rotation :radius}
+           (into #{} xf:mapcat-type->options [:image :rect]))
+        "mixing legacy image shapes with rectangles does not throw"))

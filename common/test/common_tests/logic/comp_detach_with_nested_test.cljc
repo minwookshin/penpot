@@ -7,16 +7,36 @@
 (ns common-tests.logic.comp-detach-with-nested-test
   (:require
    [app.common.files.changes-builder :as pcb]
-   [app.common.logic.libraries :as cll]
+   [app.common.logic.instances :as cli]
    [app.common.test-helpers.components :as thc]
    [app.common.test-helpers.compositions :as tho]
    [app.common.test-helpers.files :as thf]
    [app.common.test-helpers.ids-map :as thi]
+   [app.common.test-helpers.normalize :as thn]
    [app.common.test-helpers.shapes :as ths]
    [app.common.types.component :as ctk]
    [clojure.test :as t]))
 
 (t/use-fixtures :each thi/test-fixture)
+
+(t/deftest undo-of-detach-restores-overrides-and-remote-sync-state
+  (let [file (-> (thf/sample-file :file1)
+                 (tho/add-simple-component-with-copy
+                  :component1 :main-root :main-child :copy-root
+                  :copy-root-params {:children-labels [:copy-child]})
+                 (ths/update-shape :copy-root :opacity 0.4)
+                 (ths/update-shape :copy-child :fills
+                                   (ths/sample-fills-color :fill-color "#ff0000"))
+                 (ths/update-shape :copy-child :remote-synced true))
+        page (thf/current-page file)
+        changes (cli/generate-detach-component (pcb/empty-changes)
+                                               (thi/id :copy-root) (:data file)
+                                               (:id page) {(:id file) file})
+        detached (thf/apply-changes file changes)
+        undone (thf/apply-changes detached {:redo-changes (:undo-changes changes)})]
+    (t/is (nil? (:shape-ref (ths/get-shape detached :copy-root))))
+    (t/is (nil? (:touched (ths/get-shape detached :copy-child))))
+    (t/is (= (thn/normalize-file file) (thn/normalize-file undone)))))
 
 ;; Related .penpot file: common/test/cases/detach-with-nested.penpot
 (defn- setup-file
@@ -74,7 +94,7 @@
         page (thf/current-page file)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -93,15 +113,15 @@
     ;; are advanced to point to the new near main inside board-with-ellipse.
     (t/is (ctk/instance-root? copy-h-board-with-ellipse))
     (t/is (= (:shape-ref copy-h-board-with-ellipse) (thi/id :board-with-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-h-board-with-ellipse)))
+    (t/is (not (ctk/swapped? copy-h-board-with-ellipse)))
 
     (t/is (ctk/instance-head? copy-nested-h-ellipse))
     (t/is (= (:shape-ref copy-nested-h-ellipse) (thi/id :nested-h-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-h-ellipse)))
+    (t/is (not (ctk/swapped? copy-nested-h-ellipse)))
 
     (t/is (not (ctk/instance-head? copy-nested-ellipse)))
     (t/is (= (:shape-ref copy-nested-ellipse) (thi/id :nested-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-ellipse)))))
+    (t/is (not (ctk/swapped? copy-nested-ellipse)))))
 
 (t/deftest test-advance-in-library
   (let [;; ==== Setup
@@ -116,7 +136,7 @@
         page (thf/current-page file)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -133,18 +153,17 @@
     ;; ==== Check
 
     ;; It should the same as above, but in an external library.
-    (thf/dump-file file)
     (t/is (ctk/instance-root? copy-h-board-with-ellipse))
     (t/is (= (:shape-ref copy-h-board-with-ellipse) (thi/id :board-with-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-h-board-with-ellipse)))
+    (t/is (not (ctk/swapped? copy-h-board-with-ellipse)))
 
     (t/is (ctk/instance-head? copy-nested-h-ellipse))
     (t/is (= (:shape-ref copy-nested-h-ellipse) (thi/id :nested-h-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-h-ellipse)))
+    (t/is (not (ctk/swapped? copy-nested-h-ellipse)))
 
     (t/is (not (ctk/instance-head? copy-nested-ellipse)))
     (t/is (= (:shape-ref copy-nested-ellipse) (thi/id :nested-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-ellipse)))))
+    (t/is (not (ctk/swapped? copy-nested-ellipse)))))
 
 (t/deftest test-advance-in-broken-library
   (let [;; ==== Setup
@@ -159,7 +178,7 @@
         page (thf/current-page file)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -197,7 +216,7 @@
         page (thf/current-page file)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -216,15 +235,138 @@
     ;; as they already pointing to the near main inside board-with-rectangle.
     (t/is (ctk/instance-root? copy-h-board-with-rectangle))
     (t/is (= (:shape-ref copy-h-board-with-rectangle) (thi/id :board-with-rectangle)))
-    (t/is (nil? (ctk/get-swap-slot copy-h-board-with-rectangle)))
+    (t/is (not (ctk/swapped? copy-h-board-with-rectangle)))
 
     (t/is (ctk/instance-head? copy-nested-h-rectangle))
     (t/is (= (:shape-ref copy-nested-h-rectangle) (thi/id :nested-h-rectangle)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-h-rectangle)))
+    (t/is (not (ctk/swapped? copy-nested-h-rectangle)))
 
     (t/is (not (ctk/instance-head? copy-nested-rectangle)))
     (t/is (= (:shape-ref copy-nested-rectangle) (thi/id :nested-rectangle)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-rectangle)))))
+    (t/is (not (ctk/swapped? copy-nested-rectangle)))))
+
+(t/deftest test-dont-advance-under-swapped-nested-copy
+  (let [;; ==== Setup
+        ;; :copy-big-board [:name Big Board]                                 #--> :big-board
+        ;;     :copy-h-board-with-ellipse [:name Board with ellipse]         @--> :h-board-with-ellipse
+        ;;         :copy-board-with-rectangle [:name Board with rectangle] @--> :nested2-h-ellipse (swapped)
+        ;;             :copy-nested-h-rectangle [:name Rectangle]            @--> :nested-h-rectangle
+        ;;                 :copy-nested-rectangle [:name rectangle]          ---> :nested-rectangle
+        file (-> (setup-file)
+                 (thc/instantiate-component :c-big-board
+                                            :copy-big-board
+                                            :children-labels [:copy-h-board-with-ellipse
+                                                              :copy-nested-h-ellipse
+                                                              :copy-nested-ellipse])
+                 (thc/component-swap :copy-nested-h-ellipse
+                                     :c-board-with-rectangle
+                                     :copy-board-with-rectangle
+                                     :children-labels [:copy-nested-h-rectangle
+                                                       :copy-nested-rectangle]))
+
+        page (thf/current-page file)
+
+        ;; ==== Action
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
+                                                  (pcb/with-page page)
+                                                  (pcb/with-objects (:objects page)))
+                                              page
+                                              {(:id file) file}
+                                              (thi/id :copy-big-board))
+        file'   (thf/apply-changes file changes)
+
+        ;; ==== Get
+        copy-h-board-with-ellipse (ths/get-shape file' :copy-h-board-with-ellipse)
+        copy-board-with-rectangle (ths/get-shape file' :copy-board-with-rectangle)
+        copy-nested-h-rectangle   (ths/get-shape file' :copy-nested-h-rectangle)
+        copy-nested-rectangle     (ths/get-shape file' :copy-nested-rectangle)]
+
+    ;; ==== Check
+
+    ;; The first level copy becomes a root copy and advances one level.
+    (t/is (ctk/instance-root? copy-h-board-with-ellipse))
+    (t/is (= (:shape-ref copy-h-board-with-ellipse) (thi/id :board-with-ellipse)))
+    (t/is (not (ctk/swapped? copy-h-board-with-ellipse)))
+
+    ;; The nested copy swapped in the detached copy advances by position and
+    ;; stays swapped. Its children follow the main of board-with-rectangle,
+    ;; so they must not advance.
+    (t/is (= (:shape-ref copy-board-with-rectangle) (thi/id :nested-h-ellipse)))
+    (t/is (ctk/swapped? copy-board-with-rectangle))
+
+    (t/is (= (:shape-ref copy-nested-h-rectangle) (thi/id :nested-h-rectangle)))
+    (t/is (= (:shape-ref copy-nested-rectangle) (thi/id :nested-rectangle)))))
+
+(t/deftest test-dont-advance-under-deep-swapped-nested-copy
+  (let [;; ==== Setup
+        ;; {:huge-board} [:name Huge Board]                                  # [Component :c-huge-board]
+        ;;     :big-board-in-huge [:name Big Board]                          @--> :big-board
+        ;;         :h-board-in-huge [:name Board with ellipse]               @--> :h-board-with-ellipse
+        ;;             :nested3-h-ellipse [:name Ellipse]                    @--> :nested2-h-ellipse
+        ;;                 :nested3-ellipse [:name Ellipse]                  ---> :nested2-ellipse
+        ;; :copy-huge-board [:name Huge Board]                               #--> :huge-board
+        ;;     :copy-big-board [:name Big Board]                             @--> :big-board-in-huge
+        ;;         :copy-h-board-with-ellipse [:name Board with ellipse]     @--> :h-board-in-huge
+        ;;             :copy-board-with-rectangle [:name Board with rectangle] @--> :nested3-h-ellipse (swapped)
+        ;;                 :copy-nested-h-rectangle [:name Rectangle]        @--> :nested-h-rectangle
+        ;;                     :copy-nested-rectangle [:name rectangle]      ---> :nested-rectangle
+        file (-> (setup-file)
+                 (tho/add-frame :huge-board :name "Huge Board")
+                 (thc/instantiate-component :c-big-board
+                                            :big-board-in-huge
+                                            :parent-label :huge-board
+                                            :children-labels [:h-board-in-huge
+                                                              :nested3-h-ellipse
+                                                              :nested3-ellipse])
+                 (thc/make-component :c-huge-board :huge-board)
+                 (thc/instantiate-component :c-huge-board
+                                            :copy-huge-board
+                                            :children-labels [:copy-big-board
+                                                              :copy-h-board-with-ellipse
+                                                              :copy-nested-h-ellipse
+                                                              :copy-nested-ellipse])
+                 (thc/component-swap :copy-nested-h-ellipse
+                                     :c-board-with-rectangle
+                                     :copy-board-with-rectangle
+                                     :children-labels [:copy-nested-h-rectangle
+                                                       :copy-nested-rectangle]))
+
+        page (thf/current-page file)
+
+        ;; ==== Action
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
+                                                  (pcb/with-page page)
+                                                  (pcb/with-objects (:objects page)))
+                                              page
+                                              {(:id file) file}
+                                              (thi/id :copy-huge-board))
+        file'   (thf/apply-changes file changes)
+
+        ;; ==== Get
+        copy-big-board            (ths/get-shape file' :copy-big-board)
+        copy-h-board-with-ellipse (ths/get-shape file' :copy-h-board-with-ellipse)
+        copy-board-with-rectangle (ths/get-shape file' :copy-board-with-rectangle)
+        copy-nested-h-rectangle   (ths/get-shape file' :copy-nested-h-rectangle)
+        copy-nested-rectangle     (ths/get-shape file' :copy-nested-rectangle)]
+
+    ;; ==== Check
+
+    ;; The first level copy becomes a root copy and advances one level.
+    (t/is (ctk/instance-root? copy-big-board))
+    (t/is (= (:shape-ref copy-big-board) (thi/id :big-board)))
+    (t/is (not (ctk/swapped? copy-big-board)))
+
+    ;; The non-swapped nested copy under it advances one level too.
+    (t/is (= (:shape-ref copy-h-board-with-ellipse) (thi/id :h-board-with-ellipse)))
+
+    ;; The nested copy swapped two levels down advances by position and
+    ;; stays swapped. Its children follow the main of board-with-rectangle,
+    ;; so they must not advance.
+    (t/is (= (:shape-ref copy-board-with-rectangle) (thi/id :nested2-h-ellipse)))
+    (t/is (ctk/swapped? copy-board-with-rectangle))
+
+    (t/is (= (:shape-ref copy-nested-h-rectangle) (thi/id :nested-h-rectangle)))
+    (t/is (= (:shape-ref copy-nested-rectangle) (thi/id :nested-rectangle)))))
 
 (t/deftest test-propagate-slot-when-swapped-main
   (let [;; ==== Setup
@@ -242,7 +384,7 @@
         page (thf/current-page file)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -260,17 +402,17 @@
     ;; This one is advanced normally, as it has not been swapped.
     (t/is (ctk/instance-root? copy-h-board-with-ellipse))
     (t/is (= (:shape-ref copy-h-board-with-ellipse) (thi/id :board-with-ellipse)))
-    (t/is (nil? (ctk/get-swap-slot copy-h-board-with-ellipse)))
+    (t/is (not (ctk/swapped? copy-h-board-with-ellipse)))
 
-    ;; If the nested copy has been swapped in the main, it does advance,
-    ;; but the swap slot of the near main is propagated to the copy.
+    ;; If the nested copy has been swapped in the main, it advances by
+    ;; position, and takes the swap of the near main.
     (t/is (ctk/instance-head? copy-nested-h-rectangle))
-    (t/is (= (:shape-ref copy-nested-h-rectangle) (thi/id :r-rectangle)))
-    (t/is (= (ctk/get-swap-slot copy-nested-h-rectangle) (thi/id :nested-h-ellipse)))
+    (t/is (= (:shape-ref copy-nested-h-rectangle) (thi/id :nested-h-ellipse)))
+    (t/is (ctk/swapped? copy-nested-h-rectangle))
 
     (t/is (not (ctk/instance-head? copy-nested-rectangle)))
     (t/is (= (:shape-ref copy-nested-rectangle) (thi/id :rectangle)))
-    (t/is (nil? (ctk/get-swap-slot copy-nested-rectangle)))))
+    (t/is (not (ctk/swapped? copy-nested-rectangle)))))
 
 (t/deftest test-propagate-touched
   (let [;; ==== Setup
@@ -287,7 +429,7 @@
         copy-nested2-ellipse (ths/get-shape file :copy-nested2-ellipse)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -331,7 +473,7 @@
         copy-nested2-ellipse (ths/get-shape file :copy-nested2-ellipse)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -376,7 +518,7 @@
         copy-nested2-rectangle (ths/get-shape file :copy-nested2-rectangle)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -421,7 +563,7 @@
         copy-nested2-rectangle (ths/get-shape file :copy-nested2-rectangle)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page
@@ -459,7 +601,7 @@
         page (thf/current-page file)
 
         ;; ==== Action
-        changes (cll/generate-detach-instance (-> (pcb/empty-changes nil)
+        changes (cli/generate-detach-instance (-> (pcb/empty-changes nil)
                                                   (pcb/with-page page)
                                                   (pcb/with-objects (:objects page)))
                                               page

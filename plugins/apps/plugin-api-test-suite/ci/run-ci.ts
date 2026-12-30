@@ -2,8 +2,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Page } from 'playwright';
+import { TEMPORARY_PREFIX } from '../src/framework/temporary';
 import type { CoverageReport, TestResult } from '../src/framework/types';
 import { startStaticServer, type StaticServer } from './static-server.ts';
+import {
+  createUpdateFileV2Response,
+  UPDATE_FILE_RESPONSE,
+  UPDATE_FILE_ROUTE,
+  UPDATE_FILE_V2_ROUTE,
+} from '../../../ci/update-file-mock.ts';
 
 // Out-of-sandbox CI driver (Node + Playwright). Injects the prebuilt
 // `headless.js` bundle (built from the in-sandbox entry `src/ci/headless.ts` —
@@ -42,6 +49,9 @@ const APP_ERROR_RE =
   /^(Internal Error|Unexpected Error|Assertion Error|Uncaught Exception|Uncaught Rejection):/;
 
 const MOCKED = !!process.env['MOCK_BACKEND'];
+
+// Limit for the whole run; each test also has its own 15s limit in the runner.
+const RUN_TIMEOUT_MS = 300000;
 const MOCK_BASE_URL = 'http://localhost:3000';
 const apiUrl = MOCKED
   ? MOCK_BASE_URL
@@ -52,12 +62,13 @@ const headlessBundlePath = resolve(
   '../../../dist/apps/plugin-api-test-suite/headless.js',
 );
 
-// Source the permissions from the same manifest the real plugin ships with, so
-// the CI sandbox never drifts from what users actually grant.
+// Source the permissions and scope from the same manifest the real plugin ships
+// with, so the CI sandbox never drifts from what users actually grant.
 const manifestPath = resolve(here, '../public/manifest.json');
-const PERMISSIONS: string[] = (
-  JSON.parse(readFileSync(manifestPath, 'utf-8')) as { permissions: string[] }
-).permissions;
+const MANIFEST = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
+  permissions: string[];
+  scope?: string;
+};
 
 function cleanId(id: string): string {
   return id.replace('~u', '');
@@ -94,7 +105,70 @@ async function login() {
   if (!authToken)
     throw new Error('Login failed: no auth-token cookie returned');
 
-  return { authToken, defaultProjectId: loginData['~:default-project-id'] };
+  return {
+    authToken,
+    defaultProjectId: loginData['~:default-project-id'],
+    defaultTeamId: cleanId(loginData['~:default-team-id']),
+  };
+}
+
+// Calls a backend RPC with plain JSON in and out. Commands without a result
+// answer with an empty body.
+async function rpc<T>(
+  authToken: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<T> {
+  const response = await fetch(`${apiUrl}/api/main/methods/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      cookie: authToken,
+    },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`${method} failed with status ${response.status}`);
+  }
+  const body = await response.text();
+  return (body ? JSON.parse(body) : undefined) as T;
+}
+
+// Deletes the teams the tests created, with their projects and files.
+async function deleteTemporaryTeams(authToken: string): Promise<number> {
+  const teams = await rpc<{ id: string; name: string }[]>(
+    authToken,
+    'get-teams',
+    {},
+  );
+  const temporary = teams.filter((team) =>
+    team.name.startsWith(TEMPORARY_PREFIX),
+  );
+  for (const team of temporary) {
+    await rpc(authToken, 'delete-team', { id: team.id });
+  }
+  return temporary.length;
+}
+
+// Deletes the projects the tests created (see `src/framework/temporary.ts`),
+// with the files in them.
+async function deleteTemporaryProjects(
+  authToken: string,
+  teamId: string,
+): Promise<number> {
+  const projects = await rpc<
+    { id: string; name: string; deletedAt?: string | null }[]
+  >(authToken, 'get-projects', { 'team-id': teamId });
+  // Projects already in the trash are listed too; skip them.
+  const temporary = projects.filter(
+    (project) =>
+      !project.deletedAt && project.name.startsWith(TEMPORARY_PREFIX),
+  );
+  for (const project of temporary) {
+    await rpc(authToken, 'delete-project', { id: project.id });
+  }
+  return temporary.length;
 }
 
 async function createFile(
@@ -130,11 +204,10 @@ async function createFile(
   return (await response.json()) as FileRpc;
 }
 
-function getFileUrl(file: FileRpc): string {
-  const projectId = cleanId(file['~:project-id']);
+function getFileUrl(file: FileRpc, teamId: string): string {
   const fileId = cleanId(file['~:id']);
   const pageId = cleanId(file['~:data']['~:pages'][0]);
-  return `${apiUrl}/#/workspace/${projectId}/${fileId}?page-id=${pageId}`;
+  return `${apiUrl}/?screen=workspace&team-id=${teamId}&file-id=${fileId}&page-id=${pageId}`;
 }
 
 // --- Mocked mode setup -------------------------------------------------------
@@ -166,11 +239,6 @@ const MOCK_RPCS: Record<string, string> = {
   'get-file-libraries?file-id=*': 'workspace/get-file-libraries-empty.json',
   'update-profile-props': 'workspace/update-profile-empty.json',
 };
-
-// Persistence (`update-file`) response shape the frontend expects: it reads
-// `revn`/`lagged` (persistence.cljs `update-file-revn`). `revn` is merged with
-// `max`, so a low value is harmless.
-const UPDATE_FILE_RESPONSE = JSON.stringify({ '~:revn': 1, '~:lagged': [] });
 
 async function waitForServer(url: string, timeoutMs = 30000): Promise<void> {
   const start = Date.now();
@@ -242,7 +310,7 @@ async function setupMockedRoutes(page: Page): Promise<void> {
     route.fulfill({
       status: 200,
       contentType: 'application/javascript',
-      body: 'var penpotFlags = "";\n',
+      body: 'var penpotFlags = "disable-admin-console";\n',
     }),
   );
 
@@ -268,14 +336,19 @@ async function setupMockedRoutes(page: Page): Promise<void> {
     }),
   );
 
-  // Blanket no-op persistence: most of the Plugin API mutates the in-memory
-  // store optimistically, so a 200 `update-file` mock is enough for the bulk of
-  // the suite to run against in-memory state.
-  await page.route(/\/api\/main\/methods\/update-file\b/, (route) =>
+  // Acknowledge saves without persisting the edited document.
+  await page.route(UPDATE_FILE_ROUTE, (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/transit+json',
       body: UPDATE_FILE_RESPONSE,
+    }),
+  );
+  await page.route(UPDATE_FILE_V2_ROUTE, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/transit+json',
+      body: createUpdateFileV2Response(route.request().postData() ?? ''),
     }),
   );
 }
@@ -348,6 +421,7 @@ async function main() {
   let server: StaticServer | undefined;
   let fileUrl: string;
   let authToken: string | undefined;
+  let teamId: string | undefined;
 
   if (MOCKED) {
     server = await startE2eServer();
@@ -356,8 +430,9 @@ async function main() {
   } else {
     const session = await login();
     authToken = session.authToken;
+    teamId = session.defaultTeamId;
     const file = await createFile(authToken, session.defaultProjectId);
-    fileUrl = getFileUrl(file);
+    fileUrl = getFileUrl(file, session.defaultTeamId);
   }
 
   const renderWasm = process.env['RENDER_WASM'];
@@ -468,7 +543,7 @@ async function main() {
   );
 
   await page.evaluate(
-    ({ code, permissions }) => {
+    ({ code, permissions, scope }) => {
       (
         globalThis as unknown as { ɵloadPlugin: (m: unknown) => void }
       ).ɵloadPlugin({
@@ -478,23 +553,45 @@ async function main() {
         icon: '',
         description: '',
         permissions,
+        scope,
       });
     },
-    { code: injectedCode, permissions: PERMISSIONS },
+    {
+      code: injectedCode,
+      permissions: MANIFEST.permissions,
+      scope: MANIFEST.scope,
+    },
   );
 
-  await Promise.race([
-    done,
-    new Promise<void>((_, reject) =>
-      setTimeout(
-        () => reject(new Error('Timed out waiting for test results')),
-        120000,
+  try {
+    await Promise.race([
+      done,
+      new Promise<void>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('Timed out waiting for test results')),
+          RUN_TIMEOUT_MS,
+        ),
       ),
-    ),
-  ]);
+    ]);
+  } finally {
+    await browser.close();
+    await server?.close();
 
-  await browser.close();
-  await server?.close();
+    // Runs after a timeout too, so an interrupted run leaves nothing behind.
+    if (authToken && teamId) {
+      try {
+        const projects = await deleteTemporaryProjects(authToken, teamId);
+        const teams = await deleteTemporaryTeams(authToken);
+        if (projects > 0 || teams > 0) {
+          console.log(
+            `\nDeleted ${projects} temporary project(s) and ${teams} team(s).`,
+          );
+        }
+      } catch (err) {
+        console.warn(`\nCould not delete temporary data: ${String(err)}`);
+      }
+    }
+  }
 
   printReport(results, coverage, skipped);
 

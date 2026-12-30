@@ -4,11 +4,8 @@
 //
 // Copyright (c) KALEIDOS SUBSIDIARY SL
 
-@use "ds/_sizes.scss" as *;
-@use "ds/typography.scss" as t;
 @use "ds/_borders.scss" as *;
 @use "ds/_utils.scss" as *;
-@use "refactor/common-refactor.scss" as deprecated;
 @use "../../../sidebar/common/sidebar.scss" as sidebar;
 
 .shadow-element {
@@ -54,8 +51,12 @@
   }
 }
 
-.shadow-basic-select {
+.shadow-basic-select-wrapper {
   flex-grow: 1;
+}
+
+// Joined to the options button on its left.
+.shadow-basic-select {
   border-radius: 0 $br-8 $br-8 0;
 }
 
@@ -73,20 +74,6 @@
   display: grid;
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
-}
-
-.shadow-advanced-offset-x,
-.shadow-advanced-blur,
-.shadow-advanced-spread,
-.shadow-advanced-offset-y {
-  // TODO remove this input by changing the input to DS component
-  @extend %input-element;
-  @include t.use-typography("body-small");
-
-  .shadow-advanced-label {
-    padding-inline-start: var(--sp-s);
-    inline-size: px2rem(60);
-  }
 }
 
 .shadow-advanced-offset-x {

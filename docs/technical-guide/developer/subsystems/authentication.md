@@ -65,7 +65,7 @@ When the user press one of the "Log in with XXX" button, frontend calls
 generates a request token and redirects the user to the service provider to
 authenticate in it.
 
-If succesful, the provider redirects to the<code class="language-clojure">/auth/oauth/:provider/callback</code>.
+If successful, the provider redirects to the<code class="language-clojure">/auth/oauth/:provider/callback</code>.
 This verifies the call with the request token, extracts another access token
 from the auth response, and uses it to request the email and full name from the
 service provider.
@@ -94,14 +94,45 @@ Similarly as the OIDC backend, it checks if the profile exists, and calls
 
 ## Sessions
 
-User sessions are created when a user logs in via any one of the backends. A
-session token is generated (a JWT token that does not currently contain any data)
-and returned to frontend as a cookie.
+User sessions are created when a user logs in via any one of the backends. The
+backend generates a signed JWT token and returns it to the frontend as an
+<code class="language-text">auth-token</code> cookie. A matching row is stored in
+the <code class="language-text">http_session_v2</code> table with the profile id
+and the session timestamps.
 
-Normally the session is stored in a DB table with the information of the user
-profile and the session expiration. But if a frontend connects to the backend in
-"read only" mode (for example, to debug something in production with the local
-devenv), sessions are stored in memory (may be lost if the backend restarts).
+A request is authenticated only when the token verifies, its session row still
+exists and the session is within the idle timeout. The token claims carry the session row id (<code
+class="language-clojure">:sid</code>), the last activity instant (<code
+class="language-clojure">:iat</code>) and an absolute expiration (<code
+class="language-clojure">:exp</code>). The server enforces two independent
+limits:
+
+* **Idle timeout:** a session that is not renewed within
+  <code class="language-bash">PENPOT_AUTH_TOKEN_COOKIE_MAX_AGE</code> (default 7
+  days) stops working at once. The backend checks the session's last renewal
+  time on every request, so the row does not need to be deleted first.
+* **Absolute maximum:** a session cannot live longer than
+  <code class="language-bash">PENPOT_AUTH_TOKEN_COOKIE_MAX_AGE_ABSOLUTE</code>
+  (default 30 days) from its creation, no matter how much it is renewed. The
+  <code class="language-clojure">:exp</code> claim enforces this even when the
+  cookie is still present.
+
+Sessions are automatically renewed every 6 hours of use (not configurable).
+Renewal issues a new token but keeps the same session row, so the absolute
+maximum is not extended. A daily garbage collector
+(<code class="language-text">session-gc</code>) deletes rows that exceed either
+the idle window or the absolute maximum.
+
+Sessions created before 2.19.0 carry no <code
+class="language-clojure">:exp</code> in their token; they are still removed by
+the 30-day <code class="language-text">created_at</code> cleanup and acquire <code
+class="language-clojure">:exp</code> on their next renewal.
+
+The normal storage is the database. When the backend uses a read-only database
+pool (for example, to debug something in production with the local devenv),
+sessions are kept in memory and are lost when the backend restarts. The
+organization SSO gate keeps an additional 4-hour entry inside the same session
+row, separate from the session token lifetime.
 
 ## Team invitations
 
@@ -113,10 +144,33 @@ is routed, depending if the email corresponds to an existing account or not. The
 <code class="language-clojure">:register-profile</code> or <code class="language-clojure">:login</code> services are used, and the invitation token is
 attached so that the profile is linked to the team at the end.
 
+There is a shortcut when the `:email-verification` flag is disabled: if the invited email
+already corresponds to an existing profile, the `create-invitation` function (in
+`app.rpc.commands.teams-invitations`) adds the profile to the team directly, without
+creating an invitation token or sending an email, and marks the profile as active if it
+was inactive. Emails without an existing profile follow the normal invitation flow
+described above.
+
 ## Handling unfinished registrations and bouncing users
 
 All tokens have an expiration date, and when they are put in a permanent
 storage, a garbage colector task visits it periodically to cleand old items.
+
+When a registration repeats the email of an inactive profile,
+`:register-profile` compares the submitted credentials with those stored on the
+profile. Matching credentials (the same password, or the same SSO provider
+subject and provider ID) are kept. When the credentials differ, the profile's
+password, `auth-backend` and SSO provider props are cleared. When the
+verification threshold has elapsed, the server resends the verification
+message and updates `modified_at`; before it, the repeated registration is
+ignored without sending a message or moving `modified_at`, so the owner can
+still use the message sent by the first registration. After activation, the
+person who verifies the address can set a password in settings (the form still
+asks for an old password, but the backend ignores it when none is stored) or
+use password recovery or a verified provider. A repeated registration never
+changes or clears the credentials of an active profile, although it keeps
+updating `modified_at` and resending the verification message when the
+threshold has elapsed.
 
 Also our email sever registers email bounces and spam complaint reportings
 (see <code class="language-text">backend/src/app/emails.clj</code>). When the email of one profile receives too

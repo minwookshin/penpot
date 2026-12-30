@@ -13,6 +13,16 @@
   display: grid;
 }
 
+.options-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.section-title {
+  color: var(--color-foreground-primary);
+  margin-block: var(--sp-s);
+}
+
 .form-container {
   --menu-max-height-up: #{px2rem(180)};
 
@@ -43,13 +53,6 @@
 
 .description {
   color: var(--color-foreground-secondary);
-}
-
-.beta {
-  color: var(--color-accent-primary);
-  padding: var(--sp-xxs) var(--sp-s);
-  border: $b-1 solid var(--color-accent-primary);
-  border-radius: $br-4;
 }
 
 .title {

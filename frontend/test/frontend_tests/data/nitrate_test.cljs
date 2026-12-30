@@ -8,16 +8,21 @@
   (:require
    [app.common.time :as ct]
    [app.common.uri :as u]
+   [app.config :as cf]
    [app.main.data.event :as ev]
    [app.main.data.modal :as modal]
    [app.main.data.nitrate :as dnt]
    [app.main.data.nitrate-audit :as nitrate-audit]
    [app.main.data.notifications :as ntf]
    [app.main.data.team :as dt]
+   [app.main.repo :as rp]
+   [app.main.router :as rt]
    [app.main.store :as st]
    [app.main.ui.auth.verify-token :as verify-token]
    [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
+   [frontend-tests.helpers.async :as async]
+   [frontend-tests.helpers.mock :as mock]
    [potok.v2.core :as ptk]))
 
 (t/deftest account-age-days-test
@@ -120,15 +125,9 @@
         (t/is (contains? event :days-since-member-added))
         (t/is (nil? (:days-since-member-added event)))))))
 
-(t/deftest accept-organization-invitation-audit-event-test
-  (let [emitted (atom [])
-        props   {:team-id "team-1"
-                 :organization-id "organization-1"
-                 :role :editor
-                 :invitation-id "invitation-1"
-                 :organization-member-add-source "team-invitation"
-                 :belongs-to-team-on-add true
-                 :organization-member-count-before 4}]
+(t/deftest pending-team-invitation-redirects-to-register
+  (let [emitted           (atom [])
+        invitation-token "invitation-123"]
     (with-redefs [st/emit! (fn
                              ([event]
                               (swap! emitted conj event))
@@ -136,16 +135,13 @@
                               (swap! emitted into (cons event events))))]
       (verify-token/handle-token
        {:iss :team-invitation
-        :state :created
-        :team-id "team-1"
-        :organization-invitation-audit
-        {:origin "team-invitation-acceptance"
-         :props props}}))
+        :state :pending
+        :redirect-to :auth-register
+        :invitation-token invitation-token})
 
-    (let [event @(first @emitted)]
-      (t/is (= "accept-organization-invitation" (::ev/name event)))
-      (t/is (= "team-invitation-acceptance" (::ev/origin event)))
-      (t/is (= props (dissoc event ::ev/name ::ev/origin))))))
+      (let [event @(first @emitted)]
+        (t/is (= :auth-register (:id event)))
+        (t/is (= invitation-token (get-in event [:params :invitation-token])))))))
 
 (t/deftest build-admin-console-url-preserves-public-uri-subpath
   (t/testing "builds admin console routes below the configured Penpot subpath"
@@ -168,53 +164,48 @@
                    :query
                    u/query-string->map))))))
 
-(t/deftest build-nitrate-callback-urls-preserves-hash-query
-  (t/testing "appends subscription to an existing query inside the hash route"
-    (let [base-url  "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f"
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=nitrate-checkout-error"
-               (:error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=nitrate-checkout-finish-error"
-               (:finish-error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=nitrate-checkout-cancelled"
-               (:cancel-callback callbacks))))))
+(t/deftest build-nitrate-callback-urls-preserves-query-router-params
+  (let [base-url  "https://localhost:3449/?screen=dashboard-recent&team-id=team-123"
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=nitrate-checkout-error"
+             (:error-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=nitrate-checkout-finish-error"
+             (:finish-error-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=nitrate-checkout-cancelled"
+             (:cancel-callback callbacks)))))
 
-(t/deftest build-nitrate-callback-urls-adds-hash-query-when-missing
-  (t/testing "adds a hash query when the route has no query string yet"
-    (let [base-url  "https://localhost:3449/#/settings/subscriptions"
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks))))))
+(t/deftest build-nitrate-callback-urls-adds-query-to-admin-console-url
+  (let [base-url  "https://localhost:3449/admin-console/"
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/admin-console/?subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))))
 
-(t/deftest build-nitrate-callback-urls-adds-regular-query-without-hash
-  (t/testing "falls back to the regular URL query when there is no hash route"
-    (let [base-url  "https://localhost:3449/admin-console/licenses/billing?foo=bar"
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/admin-console/licenses/billing?foo=bar&subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks))))))
+(t/deftest build-nitrate-callback-urls-preserves-encoded-query-values
+  (let [base-url  "https://localhost:3449/?screen=dashboard-recent&name=R%26D+%2F+caf%C3%A9"
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&name=R%26D+/+caf%C3%A9&subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))))
 
 (t/deftest build-nitrate-callback-urls-accepts-uri-object
-  (t/testing "accepts a URI object as base url (used by the nitrate-form modal)"
-    (let [base-url  (u/uri "https://localhost:3449/#/settings/subscriptions")
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=nitrate-checkout-error"
-               (:error-callback callbacks))))))
+  (let [base-url  (u/uri "https://localhost:3449/?screen=settings-subscription")
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/?screen=settings-subscription&subscription=nitrate-checkout-error"
+             (:error-callback callbacks)))))
 
 (t/deftest build-nitrate-callback-urls-uses-separate-error-base
-  (t/testing "error callbacks use base-error-url while success/cancel use base-url"
-    (let [callbacks (dnt/build-nitrate-callback-urls
-                     "https://localhost:3449/#/dashboard/recent"
-                     "https://localhost:3449/#/settings/subscriptions")]
-      (t/is (= "https://localhost:3449/#/dashboard/recent?subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=nitrate-checkout-error"
-               (:error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=nitrate-checkout-finish-error"
-               (:finish-error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?subscription=nitrate-checkout-cancelled"
-               (:cancel-callback callbacks))))))
+  (let [callbacks (dnt/build-nitrate-callback-urls
+                   "https://localhost:3449/admin-console/"
+                   "https://localhost:3449/?screen=settings-subscription")]
+    (t/is (= "https://localhost:3449/admin-console/?subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=settings-subscription&subscription=nitrate-checkout-error"
+             (:error-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=settings-subscription&subscription=nitrate-checkout-finish-error"
+             (:finish-error-callback callbacks)))
+    (t/is (= "https://localhost:3449/admin-console/?subscription=nitrate-checkout-cancelled"
+             (:cancel-callback callbacks)))))
 
 (t/deftest go-to-subscription-url-is-a-string
   (t/testing "must be a string so licenses/billing?callback=... survives query encoding"
@@ -229,31 +220,20 @@
     (t/is (= ["t1" "t4"] (map :id (dnt/organization-teams teams "org-a"))))
     (t/is (= [] (dnt/organization-teams teams "org-c")))))
 
-(t/deftest organization-leave-info-splits-owned-and-not-owned-teams
+(t/deftest organization-leave-info-keeps-default-and-not-owned-teams
   (let [org-teams [{:id "default" :is-default true}
                    {:id "owned-1" :permissions {:is-owner true}}
-                   {:id "owned-2" :permissions {:is-owner true}}
                    {:id "member-1" :permissions {:is-owner false}}]
         info (dnt/organization-leave-info org-teams)]
     (t/is (= "default" (:default-team-id info)))
-    (t/is (= ["owned-1" "owned-2"] (map :id (:owned-teams info))))
     (t/is (= ["member-1"] (map :id (:not-owned-teams info))))))
-
-(t/deftest transferable-teams-boundary-at-one-member
-  (let [owned-teams [{:id "solo" :members [{:id "m1"}]}
-                     {:id "pair" :members [{:id "m1"} {:id "m2"}]}
-                     {:id "empty" :members []}]]
-    (t/is (= ["pair"] (map :id (dnt/transferable-teams owned-teams))))))
 
 (t/deftest leave-organization-fn-builds-delete-and-leave-lists
   (let [captured (atom nil)
         emitted  (atom [])
-        owned-teams [{:id "solo" :members [{:id "m1"}]}
-                     {:id "pair" :members [{:id "m1"} {:id "m2"}]}]
         not-owned-teams [{:id "member-1" :name "extra"}]
         leave-fn (dnt/leave-organization-fn {:organization {:id "org-1" :name "Acme"}
                                              :default-team-id "default"
-                                             :owned-teams owned-teams
                                              :not-owned-teams not-owned-teams
                                              :on-error :on-error-fn})]
     (with-redefs [dnt/leave-organization (fn [params] (reset! captured params) ::leave-event)
@@ -263,6 +243,7 @@
 
       (t/testing "with no teams offered for transfer"
         (leave-fn {:teams-to-transfer nil
+                   :teams-to-delete ["solo"]
                    :member-added-at "2026-07-17T00:00:00Z"
                    :organization-member-count-before 3})
 
@@ -285,6 +266,45 @@
         (t/is (= [{:id "pair" :reassign-to "new-owner"}
                   {:id "member-1"}]
                  (:teams-to-leave @captured)))))))
+
+(t/deftest show-leave-organization-modal-takes-owned-teams-from-the-summary
+  (let [requests    (atom [])
+        accepted    (atom nil)
+        transferable [{:id "pair" :name "Pair" :members [{:id "m2" :name "Other"}]}]
+        summary     {:teams-to-delete 1
+                     :teams-to-transfer 1
+                     :teams-to-exit 0
+                     :teams-to-detach 0
+                     :team-ids-to-delete ["solo"]
+                     :transferable-teams transferable
+                     :member-added-at "2026-07-17T00:00:00Z"
+                     :organization-member-count-before 3}
+        event       (dnt/show-leave-organization-modal
+                     {:organization {:id "org-1" :name "Acme"}
+                      :profile {:id "me"}
+                      :default-team-id "default"
+                      :leave-fn #(reset! accepted %)
+                      :on-error identity})]
+    (with-redefs [rp/cmd! (mock/stub
+                           (fn [cmd params]
+                             (swap! requests conj cmd)
+                             (t/is (= {:id "org-1" :default-team-id "default"} params))
+                             (rx/of summary)))
+                  modal/show (mock/stub (fn [params] params))]
+      (let [modal-params (atom nil)]
+        (rx/sub! (ptk/watch event nil nil) #(reset! modal-params %))
+
+        ;; The summary is the only request: no SSO gated member fetch
+        (t/is (= [::dnt/get-leave-organization-summary] @requests))
+        (t/is (= :leave-and-reassign-organization (:type @modal-params)))
+        (t/is (= transferable (:teams-to-transfer @modal-params)))
+
+        ((:accept @modal-params) {:teams-to-transfer [{:id "pair" :reassign-to "m2"}]})
+        (t/is (= {:teams-to-transfer [{:id "pair" :reassign-to "m2"}]
+                  :teams-to-delete ["solo"]
+                  :member-added-at "2026-07-17T00:00:00Z"
+                  :organization-member-count-before 3}
+                 @accepted))))))
 
 (t/deftest team-leave-on-error-matrix
   (t/testing "known error code shows a translated notification"
@@ -323,10 +343,158 @@
 (t/deftest build-admin-console-billing-url-encodes-string-callback
   (t/testing "billing callback query param round-trips as a real URL string"
     (let [public-uri (u/uri "https://localhost:3449/")
-          callback   "https://localhost:3449/#/settings/subscriptions"
+          callback   "https://localhost:3449/?screen=settings-subscription"
           href       (dnt/build-admin-console-url
                       public-uri
                       "licenses/billing"
                       {:callback callback})
           parsed     (-> href u/uri :query u/query-string->map :callback)]
       (t/is (= callback parsed)))))
+
+(defn- ^:async observe-add-team-rejected-by-permissions
+  "Runs `add-team-to-organization` for `team` while the backend rejects it
+  with `:not-allowed`, as when another session changed the permissions
+  after the modal opened. Resolves to the emitted events."
+  [team]
+  (let [emitted (atom [])
+        event   (dnt/add-team-to-organization {:team-id (:id team)
+                                               :organization-id "org-2"
+                                               :skip-audit? true})
+        state   {:teams {(:id team) team}}]
+    (await
+     (mock/with-mocks*
+       {rt/get-current-token (mock/stub (constantly "?screen=dashboard&team-id=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"))
+        rp/cmd! (mock/stub
+                 (fn [cmd _params]
+                   (case cmd
+                     :check-nitrate-sso (rx/of {:authorized true})
+                     ::dnt/add-team-to-organization
+                     (rx/throw (ex-info "not allowed" {:type :validation :code :not-allowed})))))
+        modal/show (mock/stub (fn [& args] {:modal-show args}))}
+       (await (async/observe (ptk/watch event state nil)
+                             :on-next #(swap! emitted conj %)))))
+    @emitted))
+
+(t/deftest ^:async add-team-to-organization-shows-no-permission-on-stale-move
+  (let [emitted (await (observe-add-team-rejected-by-permissions
+                        {:id "team-1" :organization {:id "org-1"}}))]
+    (t/is (= 2 (count emitted)))
+    (t/is (= ::dt/fetch-teams (ptk/type (first emitted))))
+    (t/is (= {:modal-show [:no-permission-modal {:type :no-organizations-change}]}
+             (second emitted)))))
+
+(t/deftest ^:async add-team-to-organization-shows-no-permission-on-stale-add
+  (let [emitted (await (observe-add-team-rejected-by-permissions
+                        {:id "team-1"}))]
+    (t/is (= 2 (count emitted)))
+    (t/is (= ::dt/fetch-teams (ptk/type (first emitted))))
+    (t/is (= {:modal-show [:no-permission-modal {:type :no-organizations-create}]}
+             (second emitted)))))
+
+(def ^:private sso-query-string
+  "screen=workspace&team-id=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d")
+
+(defn- ^:async observe-retry-organization-sso
+  "Runs `retry-organization-sso` with the given answer from the backend and
+  resolves to the uri the user is sent to."
+  [rpc-answer]
+  (let [emitted (atom [])
+        event   (dnt/retry-organization-sso {:team-id "team-1"
+                                             :organization-id "org-1"
+                                             :query-string sso-query-string})]
+    (await
+     (mock/with-mocks*
+       {rp/cmd! (mock/stub (fn [_cmd _params] (rx/of rpc-answer)))}
+       (await (async/observe (ptk/watch event {} nil)
+                             :on-next #(swap! emitted conj %)))))
+    ;; `nav-raw` exposes its destination through `@event`.
+    (-> @emitted first deref :uri)))
+
+(t/deftest ^:async retry-organization-sso-lands-on-the-route-of-the-token
+  (t/testing "without a redirect uri the user goes back to the route of the token"
+    (let [target (await (observe-retry-organization-sso {:authorized true}))]
+      (t/is (= (str cf/public-uri "?" sso-query-string) target))))
+
+  (t/testing "the redirect uri of the backend wins over the route of the token"
+    (let [target (await (observe-retry-organization-sso {:authorized false
+                                                         :redirect-uri "https://idp.example.com/authorize"}))]
+      (t/is (= "https://idp.example.com/authorize" target)))))
+
+;; --- Viewers in the team-move modals
+
+(def ^:private viewer-profile-id "00000000-0000-4000-8000-0000000000aa")
+
+(defn- organization-team
+  "The default team that carries `organization` in the teams list."
+  [team-id organization]
+  {:id team-id
+   :is-default true
+   :organization (merge {:owner-id "00000000-0000-4000-8000-0000000000bb"}
+                        organization)})
+
+(def ^:private viewer-organization
+  {:id "org-viewer" :name "Moringa Spain" :org-role "viewer"
+   :restrictions-met {:create-teams false}})
+
+(def ^:private editor-organization
+  {:id "org-editor" :name "Moringa Kenya" :org-role "editor"})
+
+(defn- ^:async observe-team-move-modal
+  "Runs `event` with `teams` as the backend teams and resolves to the
+  props of the modal it shows."
+  [event teams]
+  (let [emitted (atom [])]
+    (await
+     (mock/with-mocks*
+       {rp/cmd! (mock/stub
+                 (fn [cmd _params]
+                   (case cmd
+                     :get-teams (rx/of teams))))
+        modal/show (mock/stub (fn [& args] {:modal-show args}))}
+       (await (async/observe (ptk/watch event {:profile {:id viewer-profile-id}} nil)
+                             :on-next #(swap! emitted conj %)))))
+    (-> (filter :modal-show @emitted) last :modal-show)))
+
+(t/deftest listed-organizations-keeps-the-order-of-all-organizations
+  (let [a {:id "a"} b {:id "b"} c {:id "c"} d {:id "d"}]
+    (t/is (= [a c d] (dnt/listed-organizations [a b c d] [d a] [c])))
+    (t/is (= [] (dnt/listed-organizations [a b] [] [])))))
+
+(t/deftest ^:async add-to-organization-lists-viewer-organizations
+  (let [team  {:id "team-1"}
+        teams [team
+               (organization-team "default-1" viewer-organization)
+               (organization-team "default-2" editor-organization)]
+        [modal-type props]
+        (await (observe-team-move-modal
+                (dnt/show-add-team-to-organization-modal {:team-id "team-1"})
+                teams))]
+    (t/is (= :select-organization-modal modal-type))
+    (t/is (= ["org-viewer" "org-editor"] (mapv :id (:organizations props))))
+    (t/is (= {"org-editor" true} (:organizations-allowed props)))
+    (t/is (nil? (:info-message props)))))
+
+(t/deftest ^:async add-to-organization-lists-viewer-organizations-alone
+  (let [team  {:id "team-1"}
+        teams [team (organization-team "default-1" viewer-organization)]
+        [modal-type props]
+        (await (observe-team-move-modal
+                (dnt/show-add-team-to-organization-modal {:team-id "team-1"})
+                teams))]
+    (t/is (= :select-organization-modal modal-type))
+    (t/is (= ["org-viewer"] (mapv :id (:organizations props))))))
+
+(t/deftest ^:async change-organization-lists-viewer-organizations
+  (let [source {:id "org-source" :name "Moringa School" :org-role "editor"}
+        team   {:id "team-1" :organization (merge {:owner-id "00000000-0000-4000-8000-0000000000bb"}
+                                                  source)}
+        teams  [team
+                (organization-team "default-0" source)
+                (organization-team "default-1" viewer-organization)
+                (organization-team "default-2" editor-organization)]
+        [modal-type props]
+        (await (observe-team-move-modal
+                (dnt/show-change-team-organization-modal {:team-id "team-1"})
+                teams))]
+    (t/is (= :select-organization-modal modal-type))
+    (t/is (= ["org-viewer" "org-editor"] (mapv :id (:organizations props))))))

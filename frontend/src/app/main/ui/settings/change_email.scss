@@ -4,58 +4,24 @@
 //
 // Copyright (c) KALEIDOS SUBSIDIARY SL
 
-@use "refactor/common-refactor.scss" as deprecated;
-
-.modal-overlay {
-  @extend %modal-overlay-base;
-}
-
-.modal-container {
-  @extend %modal-container-base;
-
-  min-width: deprecated.$s-408;
-}
-
-.modal-header {
-  margin-bottom: deprecated.$s-24;
-}
-
-.modal-title {
-  @include deprecated.uppercase-title-typography;
-
-  color: var(--modal-title-foreground-color);
-}
-
-.modal-close-btn {
-  @extend %modal-close-btn-base;
-}
+@use "ds/typography.scss" as *;
 
 .modal-content {
-  @include deprecated.flex-column;
-  @include deprecated.body-small-typography;
+  @include use-typography("body-small");
 
-  gap: deprecated.$s-24;
-  margin-bottom: deprecated.$s-24;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-xxl);
 }
 
 .fields-row {
-  @include deprecated.flex-column;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-xs);
 }
 
-.select-title {
-  @include deprecated.body-small-typography;
-
-  color: var(--modal-title-foreground-color);
-}
-
-.action-buttons {
-  @extend %modal-action-btns;
-
-  button {
-    @extend %modal-accept-btn;
-  }
-}
-
-.cancel-button {
-  @extend %modal-cancel-btn;
+// Wraps header, content and footer of the DS dialog: it takes no room in the
+// DS layout.
+.dialog-form {
+  display: contents;
 }

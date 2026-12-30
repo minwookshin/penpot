@@ -12,15 +12,15 @@
    [app.config :as cf]
    [app.main.data.modal :as modal]
    [app.main.refs :as refs]
-   [app.main.ui.components.dropdown-menu :refer [dropdown-menu*
-                                                 dropdown-menu-item*]]
    [app.main.ui.components.title-bar :refer [title-bar*]]
    [app.main.ui.context :as ctx]
    [app.main.ui.ds.buttons.button :refer [button*]]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
    [app.main.ui.ds.foundations.assets.icon :as i]
+   [app.main.ui.ds.layout.menu :refer [menu* menu-item*]]
    [app.main.ui.hooks :as h]
    [app.main.ui.hooks.resize :refer [use-resize-hook]]
+   [app.main.ui.workspace.sidebar.scroll :as sc]
    [app.main.ui.workspace.tokens.management :refer [tokens-section*]]
    [app.main.ui.workspace.tokens.sets :as tsets]
    [app.main.ui.workspace.tokens.sets.context-menu :refer [token-set-context-menu*]]
@@ -29,6 +29,7 @@
    [app.main.ui.workspace.tokens.tokens-source :refer [tokens-source-info*]]
    [app.util.dom :as dom]
    [app.util.i18n :refer [tr]]
+   [app.util.keyboard :as kbd]
    [rumext.v2 :as mf]
    [shadow.resource]))
 
@@ -96,17 +97,26 @@
         can-edit-tokens?
         (mf/use-ctx ctx/can-edit-tokens?)
 
-        open-menu
+        toggle-menu
         (mf/use-fn
          (fn [event]
            (dom/stop-propagation event)
-           (reset! show-menu* true)))
+           (swap! show-menu* not)))
 
-        close-menu
+        ;; The workspace takes Enter and Space as shortcuts: the button
+        ;; opens the menu on its own keydown.
+        on-menu-button-key-down
         (mf/use-fn
+         (mf/deps toggle-menu)
          (fn [event]
-           (dom/stop-propagation event)
-           (reset! show-menu* false)))
+           (when (or (kbd/enter? event) (kbd/space? event))
+             (dom/prevent-default event)
+             (toggle-menu event))))
+
+        on-menu-open-change
+        (mf/use-fn
+         (fn [open]
+           (reset! show-menu* open)))
 
         on-export
         (mf/use-fn
@@ -125,22 +135,25 @@
            (modal/show! :tokens/settings {})))]
 
     [:div {:class (stl/css :import-export-button-wrapper)}
-     [:> button* {:on-click open-menu
-                  :type "button"
-                  :icon i/import-export
-                  :variant "secondary"}
-      (tr "workspace.tokens.tools")]
-     [:> dropdown-menu* {:show show-menu?
-                         :on-close close-menu
-                         :id "tokens-menu"
-                         :class (stl/css :import-export-menu)}
+     [:> menu* {:is-open show-menu?
+                :on-open-change on-menu-open-change
+                :placement "top end"
+                :is-dense true
+                :class (stl/css :import-export-menu)
+                :trigger
+                (mf/html
+                 [:> button* {:on-click toggle-menu
+                              :on-key-down on-menu-button-key-down
+                              :type "button"
+                              :icon i/import-export
+                              :variant "secondary"}
+                  (tr "workspace.tokens.tools")])}
       (when can-edit-tokens?
-        [:> dropdown-menu-item* {:class (stl/css :import-export-menu-item)
-                                 :on-click on-modal-show}
-         [:div {:class (stl/css :import-menu-item)}
-          [:div (tr "labels.import")]]])
-      [:> dropdown-menu-item* {:class (stl/css :import-export-menu-item)
-                               :on-click on-export}
+        [:> menu-item* {:id "import"
+                        :on-action on-modal-show}
+         (tr "labels.import")])
+      [:> menu-item* {:id "export"
+                      :on-action on-export}
        (tr "labels.export")]]
 
      (when (and can-edit-tokens? (contains? cf/flags :token-base-font-size))
@@ -150,13 +163,12 @@
                          :on-click open-settings-modal}])]))
 
 (mf/defc tokens-sidebar-tab*
-  [{:keys [] :as props}]
+  [{:keys [scroll-store] :as props}]
   (let [{on-pointer-down-pages :on-pointer-down
          on-lost-pointer-capture-pages :on-lost-pointer-capture
          on-pointer-move-pages :on-pointer-move
          size-pages-opened :size}
         (use-resize-hook :tokens 200 38 "0.6" :y false nil)
-
         current-file-data
         (mf/deref refs/workspace-data)
 
@@ -166,7 +178,21 @@
         can-edit-tokens?
         (mf/with-memo [can-edit-file? current-file-data]
           (and can-edit-file?
-               (cfo/editable-tokens? current-file-data)))]
+               (cfo/editable-tokens? current-file-data)))
+
+        set-id
+        (mf/deref refs/selected-token-set-id)
+
+        tokens-ref
+        (mf/use-ref nil)
+
+        on-scroll-save
+        (mf/use-fn
+         (mf/deps set-id)
+         (fn [event]
+           (sc/save-scroll! scroll-store [:tokens set-id] event)))]
+
+    (sc/use-restore-scroll scroll-store :tokens set-id tokens-ref)
 
     [:> (mf/provider ctx/can-edit-tokens?) {:value can-edit-tokens?}
      [:div {:class (stl/css :sidebar-wrapper)}
@@ -174,7 +200,10 @@
        {:resize-height size-pages-opened
         :current-file-data current-file-data}]
       [:article {:class (stl/css :tokens-section-wrapper)
-                 :data-testid "tokens-sidebar"}
+                 :data-testid "tokens-sidebar"
+                 :data-scroll-container true
+                 :on-scroll on-scroll-save
+                 :ref tokens-ref}
        [:div {:class (stl/css :resize-area-horiz)
               :on-pointer-down on-pointer-down-pages
               :on-lost-pointer-capture on-lost-pointer-capture-pages

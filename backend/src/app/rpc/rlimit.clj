@@ -222,15 +222,22 @@
 
 (defn- process-limits
   [{:keys [::rds/conn] :as cfg} uid limits now]
-  (let [results   (into [] (map (partial process-limit conn uid now)) limits)
-        remaining (->> results
-                       (d/index-by ::name ::lresult/remaining)
-                       (uri/map->query-string))
-        reset     (->> results
-                       (d/index-by ::name (comp ->seconds ::lresult/reset))
-                       (uri/map->query-string))
+  (let [results     (into [] (map (partial process-limit conn uid now)) limits)
+        remaining   (->> results
+                         (d/index-by ::name ::lresult/remaining)
+                         (uri/map->query-string))
+        reset       (->> results
+                         (d/index-by ::name (comp ->seconds ::lresult/reset))
+                         (uri/map->query-string))
 
-        rejected  (d/seek (complement ::lresult/allowed) results)]
+        rejected    (d/seek (complement ::lresult/allowed) results)
+
+        ;; Seconds until the client can retry: the longest reset among the
+        ;; limits that currently reject the request. Only emitted on 429.
+        retry-after (->> results
+                         (remove ::lresult/allowed)
+                         (map #(->seconds (ct/diff now (::lresult/reset %))))
+                         (reduce max 0))]
 
     (when rejected
       (let [event {::id (uuid/next)
@@ -254,8 +261,10 @@
      ::allowed (not (some? rejected))
      ::remaingin remaining
      ::reset reset
-     ::headers  {"x-rate-limit-remaining" remaining
-                 "x-rate-limit-reset" reset}}))
+     ::headers  (cond-> {"x-rate-limit-remaining" remaining
+                         "x-rate-limit-reset" reset}
+                  (some? rejected)
+                  (assoc "retry-after" (str retry-after)))}))
 
 (defn- get-limits
   [state skey sname]
@@ -287,13 +296,23 @@
   (when-let [limits (get-limits rlimit skey sname)]
     (rds/run! cfg process-request' limits params)))
 
+(defn- method-name
+  "The name of the method whose limits apply to `mdata`. A command that
+  replaces another one declares `::rlimit/method` with the same name, so
+  both share the bucket and its per-profile counter instead of doubling the
+  quota."
+  [mdata]
+  (or (::method mdata)
+      (->> mdata ::sv/spec name)))
+
 (defn wrap
   [{:keys [::rpc/rlimit] :as cfg} f mdata]
   (assert (or (nil? rlimit) (valid-rlimit-instance? rlimit)) "expected a valid rlimit instance")
 
   (if rlimit
-    (let [skey  (keyword (::rpc/module cfg) (->> mdata ::sv/spec name))
-          sname (str (::rpc/module cfg) "." (->> mdata ::sv/spec name))
+    (let [mname (method-name mdata)
+          skey  (keyword (::rpc/module cfg) mname)
+          sname (str (::rpc/module cfg) "." mname)
           cfg   (-> cfg
                     (assoc ::skey skey)
                     (assoc ::sname sname))]

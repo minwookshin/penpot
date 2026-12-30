@@ -12,22 +12,28 @@
    [app.common.files.helpers :as cfh]
    [app.common.geom.shapes :as gsh]
    [app.common.types.shape-tree :as ctst]
+   [app.common.uuid :as uuid]
    [app.config :as cfg]
+   [app.main.data.clipboard :as dclp]
    [app.main.data.event :as ev]
+   [app.main.features :as features]
    [app.main.fonts :as fonts]
    [app.main.refs :as refs]
    [app.main.store :as st]
    [app.main.ui.components.code-block :refer [code-block*]]
    [app.main.ui.components.copy-button :refer [copy-button*]]
-   [app.main.ui.components.radio-buttons :refer [radio-button radio-buttons]]
+   [app.main.ui.ds.buttons.button :refer [button*]]
+   [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
+   [app.main.ui.ds.controls.radio-buttons :refer [radio-buttons*]]
+   [app.main.ui.ds.foundations.assets.icon :as i :refer [icon*]]
    [app.main.ui.hooks.resize :refer [use-resize-hook]]
-   [app.main.ui.icons :as deprecated-icon]
    [app.main.ui.shapes.text.fontfaces :refer [shapes->fonts]]
-   [app.util.clipboard :as clipboard]
    [app.util.code-beautify :as cb]
    [app.util.code-gen :as cg]
+   [app.util.code-gen.markup-svg-wasm :as svg.wasm]
    [app.util.dom :as dom]
    [app.util.http :as http]
+   [app.util.i18n :refer [tr]]
    [beicon.v2.core :as rx]
    [cuerdas.core :as str]
    [okulary.core :as l]
@@ -53,7 +59,8 @@
 (defn get-viewer-objects
   ([]
    (let [route      (deref refs/route)
-         page-id    (:page-id (:query-params route))]
+         page-id    (let [id (-> route :query-params :page-id)]
+                      (if (uuid? id) id (uuid/parse* id)))]
      (get-viewer-objects page-id)))
   ([page-id]
    (l/derived
@@ -113,6 +120,9 @@
         collapsed-css?    (contains? @collapsed* :css)
         collapsed-markup? (contains? @collapsed* :markup)
 
+        ;; With render-wasm active, never use classic SVG codegen for SVG markup.
+        wasm-svg-markup? (features/use-feature "render-wasm/v1")
+
         objects        (use-objects from)
 
         shapes
@@ -148,9 +158,11 @@
 
         markup-code
         (mf/use-memo
-         (mf/deps markup-type shapes images-data)
+         (mf/deps markup-type shapes images-data wasm-svg-markup?)
          (fn []
-           (cg/generate-formatted-markup-code objects markup-type shapes)))
+           (if (and (= markup-type "svg") wasm-svg-markup?)
+             (svg.wasm/get-formatted-svg-markup (mapv :id shapes))
+             (cg/generate-formatted-markup-code objects markup-type shapes))))
 
         on-markup-copied
         (mf/use-fn
@@ -199,18 +211,29 @@
          (fn [value]
            (reset! markup-type* value)))
 
+        markup-options
+        (mf/with-memo []
+          [{:id "html"
+            :label (tr "labels.html")
+            :value "html"}
+           {:id "svg"
+            :label (tr "labels.svg")
+            :value "svg"}])
+
         handle-copy-all-code
         (mf/use-fn
          (mf/deps style-code markup-code images-data fonts-data)
          (fn []
-           (clipboard/to-clipboard (gen-all-code style-code markup-code images-data fonts-data))
-           (let [origin (if (= :workspace from)
-                          "workspace"
-                          "viewer")]
-             (st/emit! (ev/event
-                        {::ev/name "copy-inspect-code"
-                         ::ev/origin origin
-                         :type "all"})))))
+           (dclp/copy-text
+            (gen-all-code style-code markup-code images-data fonts-data)
+            (fn []
+              (let [origin (if (= :workspace from)
+                             "workspace"
+                             "viewer")]
+                (st/emit! (ev/event
+                           {::ev/name "copy-inspect-code"
+                            ::ev/origin origin
+                            :type "all"})))))))
 
         ;;handle-open-review
         ;;(mf/use-fn
@@ -278,8 +301,9 @@
     [:div {:class (stl/css-case :element-options true
                                 :viewer-code-block (= :viewer from))}
      [:div {:class (stl/css :attributes-block)}
-      [:button {:class (stl/css :download-button)
-                :on-click handle-copy-all-code}
+      [:> button* {:variant "secondary"
+                   :class (stl/css :download-button)
+                   :on-click handle-copy-all-code}
        "Copy all code"]]
 
      #_[:div.attributes-block
@@ -291,11 +315,12 @@
       [:div {:class (stl/css :code-row-lang)}
        [:button {:class (stl/css :toggle-btn)
                  :data-type "css"
+                 :aria-label "CSS"
+                 :aria-expanded (not collapsed-css?)
                  :on-click handle-collapse}
-        [:span {:class (stl/css-case
-                        :collapsabled-icon true
-                        :rotated collapsed-css?)}
-         deprecated-icon/arrow]]
+        [:> icon* {:icon-id (if collapsed-css? i/arrow-right i/arrow-down)
+                   :size "s"
+                   :class (stl/css :collapsabled-icon)}]]
 
        [:div {:class (stl/css :code-lang-option)}
         "CSS"]
@@ -306,9 +331,10 @@
        ;;              :options [{:label "CSS" :value "css"}]}]
 
        [:div {:class (stl/css :action-btns)}
-        [:button {:class (stl/css :expand-button)
-                  :on-click on-expand}
-         deprecated-icon/code]
+        [:> icon-button* {:variant "ghost"
+                          :aria-label (tr "inspect.code.expand-panel")
+                          :icon i/code
+                          :on-click on-expand}]
 
         [:> copy-button* {:data copy-css-fn
                           :class (stl/css :css-copy-btn)
@@ -330,26 +356,25 @@
       [:div {:class (stl/css :code-row-lang)}
        [:button {:class (stl/css :toggle-btn)
                  :data-type "markup"
+                 :aria-label (str/upper markup-type)
+                 :aria-expanded (not collapsed-markup?)
                  :on-click handle-collapse}
-        [:span {:class (stl/css-case
-                        :collapsabled-icon true
-                        :rotated collapsed-markup?)}
-         deprecated-icon/arrow]]
+        [:> icon* {:icon-id (if collapsed-markup? i/arrow-right i/arrow-down)
+                   :size "s"
+                   :class (stl/css :collapsabled-icon)}]]
 
-       [:& radio-buttons {:selected markup-type
-                          :on-change set-markup
-                          :class (stl/css :code-lang-options)
-                          :wide true
-                          :name "listing-style"}
-        [:& radio-button {:value "html"
-                          :id :html}]
-        [:& radio-button {:value "svg"
-                          :id :svg}]]
+       [:> radio-buttons* {:selected markup-type
+                           :on-change set-markup
+                           :class (stl/css :code-lang-options)
+                           :extended true
+                           :name "listing-style"
+                           :options markup-options}]
 
        [:div {:class (stl/css :action-btns)}
-        [:button {:class (stl/css :expand-button)
-                  :on-click on-expand}
-         deprecated-icon/code]
+        [:> icon-button* {:variant "ghost"
+                          :aria-label (tr "inspect.code.expand-panel")
+                          :icon i/code
+                          :on-click on-expand}]
 
         [:> copy-button* {:data copy-html-fn
                           :class (stl/css :html-copy-btn)

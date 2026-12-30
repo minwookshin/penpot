@@ -40,6 +40,8 @@
       load-promise)))
 
 (defn resolve-font
+  "Ensure the font of `node` is loaded. Resolves to `::font-failed` when it
+  cannot be loaded: the text is then laid out with a fallback font."
   [node]
   (let [styles  (dom/get-computed-styles node)
         font    (dom/get-property-value styles "font")
@@ -59,7 +61,7 @@
                      (load-font font))))
          (p/merr (fn [_cause]
                    (js/console.error (str/ffmt "Cannot load font %" font-id))
-                   (p/resolved nil))))))
+                   (p/resolved ::font-failed))))))
 
 
 (defn- process-text-node
@@ -80,14 +82,24 @@
      (seq (.-childNodes parent-node)))))
 
 (defn- calc-text-node-positions
-  [shape-id]
-  (let [text-nodes (-> (dom/query (dm/fmt "#html-text-node-%" shape-id))
-                       (dom/query-all ".text-node"))]
+  [root-node]
+  (let [text-nodes (dom/query-all root-node ".text-node")]
     (->> (p/all (map resolve-font text-nodes))
-         (p/fmap #(mapcat process-text-node text-nodes)))))
+         (p/fmap (fn [fonts]
+                   (cond-> (into [] (mapcat process-text-node) text-nodes)
+                     (some #{::font-failed} fonts)
+                     (with-meta {::font-failed true})))))))
+
+(defn font-failed?
+  "True when `position-data` was measured with a font that failed to load."
+  [position-data]
+  (true? (::font-failed (meta position-data))))
 
 (defn calc-position-data
-  [shape-id]
+  "Measure the position data of the text rendered in `root-node`, the
+  `.text-node-html` element of a text shape. Several renderers can hold an
+  element for the same shape at once, so it is never looked up by id."
+  [root-node]
   (letfn [(get-prop [styles prop]
             (let [value (.getPropertyValue styles prop)]
               (when (and (some? value) (not= value ""))
@@ -110,7 +122,8 @@
                                           txt/default-text-fills)
                      :text            text})))]
 
-    (when (some? shape-id)
-      (->> (calc-text-node-positions shape-id)
+    (when (some? root-node)
+      (->> (calc-text-node-positions root-node)
            (p/fmap (fn [text-data]
-                     (mapv transform-data text-data)))))))
+                     (with-meta (mapv transform-data text-data)
+                       (meta text-data))))))))

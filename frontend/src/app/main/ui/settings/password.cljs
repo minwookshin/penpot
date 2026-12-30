@@ -12,6 +12,8 @@
    [app.main.data.profile :as udu]
    [app.main.store :as st]
    [app.main.ui.components.forms :as fm]
+   [app.main.ui.ds.foundations.typography :as t]
+   [app.main.ui.ds.foundations.typography.heading :refer [heading*]]
    [app.util.dom :as dom]
    [app.util.i18n :as i18n :refer [tr]]
    [rumext.v2 :as mf]))
@@ -30,6 +32,12 @@
 
       :weak-password
       (let [details (:details data)
+            ;; Execution time translation strings (keys sent by the backend):
+            ;;   (tr "errors.weak-password.too-short")
+            ;;   (tr "errors.weak-password.insufficient-digits")
+            ;;   (tr "errors.weak-password.insufficient-lowercase")
+            ;;   (tr "errors.weak-password.insufficient-uppercase")
+            ;;   (tr "errors.weak-password.insufficient-special")
             options (when (seq details)
                       (mapv tr details))]
         (swap! form assoc-in [:extra-errors :password-1]
@@ -64,7 +72,7 @@
     ;; The old password is validated by the backend, so it only needs to be
     ;; present here; it may predate the current minimum length policy.
     [:password-old [::sm/text {:max 500}]]]
-   [:fn {:error/code "errors.password-invalid-confirmation"
+   [:fn {:error/fn #(tr "errors.password-invalid-confirmation")
          :error/field :password-2}
     (fn [{:keys [password-1 password-2]}]
       (= password-1 password-2))]])
@@ -117,5 +125,9 @@
   [:section {:class (stl/css :dashboard-settings)
              :aria-labelledby "password-section-title"}
    [:div {:class (stl/css :form-container)}
-    [:h2 {:id "password-section-title"} (tr "dashboard.password-change")]
+    [:> heading* {:level 2
+                  :typography t/title-large
+                  :class (stl/css :page-title)
+                  :id "password-section-title"}
+     (tr "dashboard.password-change")]
     [:> password-form*]]])

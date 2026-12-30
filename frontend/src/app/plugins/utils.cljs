@@ -17,10 +17,26 @@
    [app.common.types.container :as ctn]
    [app.common.types.file :as ctf]
    [app.common.types.tokens-lib :as ctob]
+   [app.common.types.tokens-status :as ctos]
    [app.main.data.helpers :as dsh]
+   [app.main.data.workspace.pages :as dwpg]
+   [app.main.data.workspace.tokens.correction :as-alias dwtc]
+   [app.main.data.workspace.tokens.library-edit :as dwtl]
+   [app.main.features :as features]
    [app.main.store :as st]
+   [app.plugins.register :as r]
+   [app.render-wasm.api :as wasm.api]
    [app.util.object :as obj]
-   [cuerdas.core :as str]))
+   [beicon.v2.core :as rx]
+   [cuerdas.core :as str]
+   [potok.v2.core :as ptk]))
+
+(defn valid-plugin-data-name?
+  [name value]
+  (and (string? name)
+       (or (nil? value)
+           (and (not (empty? name))
+                (not (re-find #"[^A-Za-z0-9._-]" name))))))
 
 (defn locate-file
   [id]
@@ -51,6 +67,69 @@
   [page-id]
   (= page-id (:current-page-id @st/state)))
 
+(defn page-ready-to-export?
+  "True when `page-id` is active and, with the WASM renderer, its shapes
+  and pending resources are loaded so an export can return the image."
+  [page-id]
+  (and (page-active? page-id)
+       (or (not (features/active-feature? @st/state "render-wasm/v1"))
+           (wasm.api/page-export-ready? page-id))))
+
+(defn wait-page-export-ready
+  "Resolves when `page-id` can be exported. With the WASM renderer this
+  waits until the page shapes and their pending images and fonts are in
+  the renderer, which is later than the page initialization event."
+  [page-id]
+  (js/Promise.
+   (fn [resolve _]
+     (if (page-ready-to-export? page-id)
+       (resolve nil)
+       (let [done? (volatile! false)]
+         (->> st/stream
+              (rx/filter (fn [event]
+                           (or ((ptk/type? ::dwpg/initialized) event)
+                               ((ptk/type? ::wasm.api/page-export-ready) event))))
+              (rx/filter (fn [_] (page-ready-to-export? page-id)))
+              (rx/take 1)
+              (rx/subs! (fn [_]
+                          (when-not @done?
+                            (vreset! done? true)
+                            (resolve nil)))))
+         (when (and (not @done?) (page-ready-to-export? page-id))
+           (vreset! done? true)
+           (resolve nil)))))))
+
+(defn wait-page-open-ready
+  "Resolves when `openPage` can finish for `page-id`.
+
+  An already active page waits until it can be exported. Opening another
+  page also waits until that page holds the values of its tokens."
+  [page-id]
+  (if (page-active? page-id)
+    (wait-page-export-ready page-id)
+    (js/Promise.
+     (fn [resolve _]
+       (let [done?   (volatile! false)
+             tokens? (volatile! false)
+             sub*    (volatile! nil)
+             finish  (fn []
+                       (when (and (not @done?)
+                                  @tokens?
+                                  (page-ready-to-export? page-id))
+                         (vreset! done? true)
+                         (some-> @sub* rx/dispose!)
+                         (resolve nil)))]
+         (vreset! sub*
+                  (->> st/stream
+                       (rx/subs! (fn [event]
+                                   (when (and ((ptk/type? ::dwtc/tokens-ready) event)
+                                              (= page-id (:page-id (deref event))))
+                                     (vreset! tokens? true))
+                                   (finish)))))
+         (when @done?
+           (some-> @sub* rx/dispose!))
+         (finish))))))
+
 (defn locate-library-color
   [file-id id]
   (assert (uuid? id) "Color not valid uuid")
@@ -76,10 +155,14 @@
             (cfo/get-tokens-lib))))
 
 (defn locate-tokens-status
+  "The tokens status of the file. A file with tokens but no status reads
+  as the empty one, as in the workspace."
   [file-id]
   (let [file      (locate-file file-id)
         file-data (ctf/file-data file)]
-    (cfo/get-tokens-status file-data)))
+    (or (cfo/get-tokens-status file-data)
+        (when (some? (locate-tokens-lib file-id))
+          ctos/empty-tokens-status))))
 
 (defn locate-token-theme
   [file-id id]
@@ -149,6 +232,29 @@
         id      (obj/get proxy "$id")]
     (when (and (some? file-id) (some? page-id) (some? id))
       (locate-shape file-id page-id id))))
+
+(defn- shape-not-found
+  [id]
+  (ex-info (dm/str "[PENPOT PLUGIN] Shape not found: " id)
+           {:type ::shape-not-found}))
+
+(defn check-shape-located
+  "Throws when shape `id` no longer exists (removed by an undo, a peer or
+  a rejected save), so a write to it does not vanish silently. Always
+  throws, whatever the plugin's validation flag: `handle-error` lets this
+  error through."
+  [file-id page-id id]
+  (when (nil? (locate-shape file-id page-id id))
+    (throw (shape-not-found id))))
+
+(defn check-shape-writable
+  "Throws when the shape behind `proxy` no longer exists (see
+  `check-shape-located`) or the workspace is read-only (see
+  `r/check-writable`)."
+  [proxy]
+  (when (nil? (proxy->shape proxy))
+    (throw (shape-not-found (obj/get proxy "$id"))))
+  (r/check-writable))
 
 (defn inside-component-copy?
   "True when `shape` is nested inside a component copy. The copy root itself is
@@ -288,9 +394,8 @@
 
 (defn check-editable-tokens
   [file-id]
-  (let [file (locate-file file-id)]
-    (when-not (cfo/editable-tokens? (ctf/file-data file))
-      (throw (js/Error. (dm/str "[PENPOT PLUGIN] Cannot modify tokens in an external library"))))))
+  (when-not (dwtl/editable-tokens? @st/state file-id)
+    (throw (js/Error. (dm/str "[PENPOT PLUGIN] Cannot modify tokens in an external library")))))
 
 (defn throw-validation-errors?
   [plugin-id]
@@ -317,10 +422,24 @@
     (display-not-valid code value)))
 
 (defn reject-not-valid
+  "Rejects a promise with the standard invalid-value Error and logs it."
   [reject code value]
   (let [msg (dm/str "[PENPOT PLUGIN] Value not valid: " value ". Code: " code)]
     (.error js/console msg)
-    (reject msg)))
+    (reject (js/Error. msg))))
+
+(def max-timeout
+  "Largest value a signed 32-bit timer accepts."
+  2147483647)
+
+(defn valid-timeout?
+  "Checks that a plugin timeout fits a signed 32-bit timer."
+  [value]
+  (or (nil? value)
+      (and (number? value)
+           (pos? value)
+           (<= value max-timeout)
+           (js/Number.isFinite value))))
 
 (defn mixed-value
   [values]
@@ -581,6 +700,11 @@
     (let [explain (-> cause ex-data ::sm/explain)
           throw? (throw-validation-errors? plugin-id)]
       (cond
+        ;; A write to a removed shape or a read-only workspace always
+        ;; reaches the plugin
+        (contains? #{::shape-not-found ::r/read-only} (-> cause ex-data :type))
+        (throw cause)
+
         ;; If it's a clojure error we throw as a validation error
         (and throw? explain)
         (throw-not-valid :error (error-messages explain))
@@ -604,3 +728,10 @@
   [p]
   (when-let [shape (proxy->shape p)]
     (ctk/main-instance? shape)))
+
+(defn non-main-into-variant-container?
+  "True when `parent` is a variant container and `child` (a shape proxy)
+   is not a main instance."
+  [parent child]
+  (and (ctk/is-variant-container? parent)
+       (not (is-main-component-proxy? child))))

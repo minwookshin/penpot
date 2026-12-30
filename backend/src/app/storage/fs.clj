@@ -20,8 +20,11 @@
    java.io.InputStream
    java.io.OutputStream
    java.nio.file.AtomicMoveNotSupportedException
+   java.nio.file.attribute.BasicFileAttributes
    java.nio.file.CopyOption
    java.nio.file.Files
+   java.nio.file.LinkOption
+   java.nio.file.NoSuchFileException
    java.nio.file.Path
    java.nio.file.StandardCopyOption))
 
@@ -106,12 +109,30 @@
         ^Path full (fs/normalize (fs/join base path))]
     (fs/exists? full)))
 
-(defmethod impl/get-object-data :fs
-  [backend {:keys [id] :as object}]
+(defmethod impl/readable-object? :fs
+  [backend {:keys [id]}]
   (assert (valid-backend? backend) "expected a valid backend instance")
   (let [^Path base (fs/path (::directory backend))
-        ^Path path (fs/path (impl/id->path id))
-        ^Path full (fs/normalize (fs/join base path))]
+        ^Path full (fs/normalize (fs/join base (fs/path (impl/id->path id))))
+        ^"[Ljava.nio.file.LinkOption;" options (make-array LinkOption 0)]
+    (try
+      (Files/readAttributes full BasicFileAttributes options)
+      true
+      (catch NoSuchFileException _
+        ;; A missing storage root is a backend failure, not a missing blob.
+        (Files/readAttributes base BasicFileAttributes options)
+        false))))
+
+(defn- get-object-path
+  [backend id]
+  (let [^Path base (fs/path (::directory backend))
+        ^Path path (fs/path (impl/id->path id))]
+    (fs/normalize (fs/join base path))))
+
+(defmethod impl/get-object-data :fs
+  [backend {:keys [id]}]
+  (assert (valid-backend? backend) "expected a valid backend instance")
+  (let [full (get-object-path backend id)]
     (when-not (fs/exists? full)
       (ex/raise :type :internal
                 :code :filesystem-object-does-not-exists
@@ -119,9 +140,16 @@
     (io/input-stream full)))
 
 (defmethod impl/get-object-bytes :fs
-  [backend object]
-  (with-open [^InputStream input (impl/get-object-data backend object)]
-    (io/read input)))
+  [backend {:keys [id]}]
+  (assert (valid-backend? backend) "expected a valid backend instance")
+  (try
+    (with-open [^InputStream input (io/input-stream (get-object-path backend id))]
+      (io/read input))
+    (catch NoSuchFileException cause
+      (ex/raise :type :internal
+                :code ::impl/object-bytes-not-found
+                :hint "storage object bytes are missing"
+                :cause cause))))
 
 (defmethod impl/get-object-url :fs
   [{:keys [::uri] :as backend} {:keys [id] :as object} _]
@@ -152,4 +180,3 @@
                   (catch Throwable _
                     (conj fail-ids id)))))
             #{} ids)))
-

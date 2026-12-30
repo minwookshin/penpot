@@ -8,11 +8,17 @@
   (:require
    ;; Requiring modifiers triggers the side-effect that wires
    ;; -child-min-width / -child-min-height into grid layout-data.
-   [app.common.geom.modifiers]
+   [app.common.geom.modifiers :as gm]
    [app.common.geom.rect :as grc]
+   [app.common.geom.shapes :as gsh]
+   [app.common.geom.shapes.grid-layout.bounds :as glb]
    [app.common.geom.shapes.grid-layout.layout-data :as gld]
+   [app.common.geom.shapes.grid-layout.params :as glparams]
+   [app.common.geom.shapes.points :as gpo]
    [app.common.math :as mth]
+   [app.common.types.modifiers :as ctm]
    [app.common.types.shape :as cts]
+   [app.common.uuid :as uuid]
    [clojure.test :as t]))
 
 ;; ---------------------------------------------------------------------------
@@ -65,6 +71,12 @@
 ;; Build a flex track (value = number of fr units) at initial size 0.01.
 (defn- flex-track [fr]
   {:type :flex :value fr :size 0.01 :max-size ##Inf})
+
+(t/deftest tracks-total-frs-ignores-non-flex-tracks
+  (t/is (= 4 (gld/tracks-total-frs [{:type :auto}
+                                    {:type :fixed :value 50}
+                                    {:type :flex :value 0}
+                                    {:type :flex :value 3}]))))
 
 ;; Build a parent frame for column testing with given column-gap.
 (defn- auto-col-parent
@@ -154,6 +166,32 @@
           result (gld/calc-layout-data frame bounds [] {} {})
           col-gap (:column-gap result)]
       (t/is (mth/close? 50.0 col-gap 0.01)))))
+
+(t/deftest grid-gap-space-around-without-tracks-keeps-the-gap
+  (let [frame  (make-grid-frame :layout-justify-content :space-around
+                                :layout-align-content :space-around
+                                :layout-grid-columns []
+                                :layout-grid-rows []
+                                :layout-gap {:column-gap 5 :row-gap 7})
+        result (gld/calc-layout-data frame (bounds-for frame) [] {} {})]
+    (t/is (mth/close? 5 (:column-gap result)))
+    (t/is (mth/close? 7 (:row-gap result)))))
+
+(t/deftest grid-layout-data-takes-an-auto-track-without-a-value
+  ;; the track editor stores an auto track with no value
+  (let [frame  (make-grid-frame :layout-grid-rows [{:type :auto :value nil}])
+        result (gld/calc-layout-data frame (bounds-for frame) [] {} {})]
+    (t/is (= 1 (count (:row-tracks result))))))
+
+(t/deftest grid-content-bounds-take-simple-paddings
+  ;; a simple padding type repeats the top and right values on the bottom
+  ;; and left: two 50 px columns and 6 px on each side
+  (let [frame   (make-grid-frame :layout-padding-type :simple
+                                 :layout-padding {:p1 3 :p2 6 :p3 9 :p4 12})
+        bounds  {(:id frame) (delay (bounds-for frame))}
+        data    (gld/calc-layout-data frame (bounds-for frame) [] bounds {})
+        content (glb/layout-content-bounds bounds frame data)]
+    (t/is (mth/close? 112 (gpo/width-points content) 0.01))))
 
 (t/deftest grid-column-gap-space-between
   (t/testing "justify-content :space-between increases column-gap correctly"
@@ -408,3 +446,140 @@
           result (gld/set-auto-multi-span (auto-col-parent) tracks cmap cells frame-bounds {} :column)]
       (t/is (mth/close? 100.0 (:size (nth result 0)) 0.001))
       (t/is (mth/close? 100.0 (:size (nth result 1)) 0.001)))))
+
+;; ---------------------------------------------------------------------------
+;; calculate-params: derived paddings are never negative
+;; ---------------------------------------------------------------------------
+;;
+;; Adding a grid layout derives the paddings from the children. A child that
+;; overflows the board gave negative paddings that the shape schema rejects,
+;; which broke autosave (#12107).
+
+(defn- grid-params-for-children
+  [& children-attrs]
+  (let [parent   (cts/setup-shape {:type :frame :x 0 :y 0 :width 100 :height 100})
+        children (mapv #(cts/setup-shape (merge {:type :rect :parent-id (:id parent)} %))
+                       children-attrs)]
+    (glparams/calculate-params nil children parent)))
+
+(t/deftest grid-calculate-params-keeps-positive-padding
+  (let [params (grid-params-for-children {:x 10 :y 20 :width 30 :height 30})]
+    (t/is (mth/close? 20 (get-in params [:layout-padding :p1])))
+    (t/is (mth/close? 10 (get-in params [:layout-padding :p2])))))
+
+(t/deftest grid-calculate-params-clamps-overflowing-child-padding
+  (let [params (grid-params-for-children {:x -10 :y -5 :width 150 :height 150})]
+    (t/is (= {:p1 0 :p2 0 :p3 0 :p4 0} (:layout-padding params)))))
+
+;; ---------------------------------------------------------------------------
+;; FR tracks with value 0 in a board that hugs its content
+;; ---------------------------------------------------------------------------
+;;
+;; With auto width, the fr unit comes from `min-fr-value`, which divided the
+;; size of each flex track by its value. A `0fr` track gave an infinite fr,
+;; then a NaN track size and NaN positions for every child, so the backend
+;; rejected the save (#12463).
+
+(t/deftest min-fr-value-ignores-zero-value-flex-tracks
+  (let [tracks [{:type :flex :value 0.0 :size 24.0}
+                {:type :flex :value 1.0 :size 10.0}]]
+    (t/is (mth/close? 10.0 (gld/min-fr-value tracks)))))
+
+(t/deftest grid-auto-width-with-zero-fr-column-keeps-finite-tracks
+  (let [frame  (make-grid-frame :layout-grid-columns [{:type :flex :value 1.0}
+                                                      {:type :flex :value 0.0}
+                                                      {:type :flex :value 1.0}]
+                                :layout-item-h-sizing :auto)
+        result (gld/calc-layout-data frame (bounds-for frame) [] {} {})]
+    (doseq [{:keys [size start-p]} (:column-tracks result)]
+      (t/is (mth/finite? size))
+      (t/is (mth/finite? (:x start-p))))))
+
+;; ---------------------------------------------------------------------------
+;; Tests: set-flex-multi-span
+;; ---------------------------------------------------------------------------
+
+(t/deftest set-flex-multi-span-span-past-the-last-track
+  (t/testing "a cell whose span ends past the last track only fills the tracks that exist"
+    ;; 3 tracks; col=2, span=3 → the span would end at track index 4.
+    ;; The cell is out of sync with the tracks, as a stale component
+    ;; copy can leave it.
+    (let [sid    (random-uuid)
+          child  (make-child 200 100)
+          tracks [(flex-track 1) (flex-track 1) (flex-track 1)]
+          cells  {:c1 (make-cell sid 2 1 3 1)}
+          cmap   {sid [(child-bounds 200 100) child]}
+          result (gld/set-flex-multi-span (auto-col-parent) tracks cmap cells frame-bounds {} :column)]
+      (t/is (mth/close? 0.01 (:size (nth result 0)) 0.001))
+      (t/is (mth/close? 100.0 (:size (nth result 1)) 0.001))
+      (t/is (mth/close? 100.0 (:size (nth result 2)) 0.001)))))
+
+(t/deftest set-flex-multi-span-span-ending-at-the-last-track
+  (t/testing "a cell that spans up to the last track allocates every track it covers"
+    (let [sid    (random-uuid)
+          child  (make-child 200 100)
+          tracks [(flex-track 1) (flex-track 1)]
+          cells  {:c1 (make-cell sid 1 1 2 1)}
+          cmap   {sid [(child-bounds 200 100) child]}
+          result (gld/set-flex-multi-span (auto-col-parent) tracks cmap cells frame-bounds {} :column)]
+      (t/is (mth/close? 100.0 (:size (nth result 0)) 0.001))
+      (t/is (mth/close? 100.0 (:size (nth result 1)) 0.001)))))
+
+(t/deftest grid-calculate-params-of-hidden-children-only-is-the-empty-grid
+  ;; hidden children take no part, as in a board with none
+  (let [empty  (glparams/calculate-params nil [] nil)
+        params (grid-params-for-children {:x 10 :y 20 :width 30 :height 30 :hidden true})
+        shape  (fn [params] (-> params
+                                (update :layout-grid-cells #(map (fn [cell] (dissoc cell :id)) (vals %)))
+                                (update :layout-grid-cells (partial sort-by (juxt :row :column)))))]
+    (t/is (= (shape empty) (shape params)))))
+
+(t/deftest grid-centers-a-child-with-half-its-margins
+  ;; a child centered in its cell centers its margin box, as CSS does
+  (let [child-id (uuid/next)
+        frame    (make-grid-frame :layout-align-items :center :layout-justify-items :center
+                                  :layout-grid-columns [{:type :fixed :value 100.0}]
+                                  :layout-grid-rows [{:type :fixed :value 30.0}]
+                                  :width 100 :height 30)
+        cell-id  (uuid/next)
+        frame    (assoc frame
+                        :shapes [child-id]
+                        :layout-grid-cells {cell-id {:id cell-id :row 1 :column 1 :row-span 1 :column-span 1
+                                                     :position :manual :align-self :auto :justify-self :auto
+                                                     :shapes [child-id]}})
+        child    (cts/setup-shape {:id child-id :type :rect :x 0 :y 0 :width 40 :height 56
+                                   :parent-id (:id frame) :frame-id (:id frame)
+                                   :layout-item-margin-type :multiple
+                                   :layout-item-margin {:m1 5 :m2 3 :m3 0 :m4 7}})
+        objects  {uuid/zero (cts/setup-shape {:id uuid/zero :type :frame :x 0 :y 0 :width 1000 :height 1000
+                                              :shapes [(:id frame)]})
+                  (:id frame) (assoc frame :parent-id uuid/zero :frame-id uuid/zero)
+                  child-id child}
+        tree     (gm/set-objects-modifiers {(:id frame) {:modifiers (ctm/reflow-modifiers)}} objects)
+        moved    (gsh/transform-shape child (get-in tree [child-id :modifiers]))
+        corner   (first (:points moved))]
+    ;; (100 - 40 + 7 - 3) / 2 and (30 - 56 + 5 - 0) / 2
+    (t/is (mth/close? 32.0 (:x corner) 0.01))
+    (t/is (mth/close? -10.5 (:y corner) 0.01))))
+
+(t/deftest grid-that-hugs-sizes-its-percent-tracks-by-content
+  ;; percentages of a size the grid takes from them would never settle
+  (let [child-id (uuid/next)
+        cell-id  (uuid/next)
+        frame    (-> (make-grid-frame :layout-grid-columns [{:type :percent :value 50.0}]
+                                      :layout-grid-rows [{:type :fixed :value 30.0}]
+                                      :layout-item-h-sizing :auto
+                                      :width 200 :height 30)
+                     (assoc :shapes [child-id]
+                            :layout-grid-cells {cell-id {:id cell-id :row 1 :column 1 :row-span 1 :column-span 1
+                                                         :position :manual :align-self :auto :justify-self :auto
+                                                         :shapes [child-id]}}))
+        child    (cts/setup-shape {:id child-id :type :rect :x 0 :y 0 :width 40 :height 20
+                                   :parent-id (:id frame) :frame-id (:id frame)})
+        objects  {uuid/zero (cts/setup-shape {:id uuid/zero :type :frame :x 0 :y 0 :width 1000 :height 1000
+                                              :shapes [(:id frame)]})
+                  (:id frame) (assoc frame :parent-id uuid/zero :frame-id uuid/zero)
+                  child-id child}
+        tree     (gm/set-objects-modifiers {(:id frame) {:modifiers (ctm/reflow-modifiers)}} objects)
+        resized  (gsh/transform-shape (get objects (:id frame)) (get-in tree [(:id frame) :modifiers]))]
+    (t/is (mth/close? 40.0 (:width (:selrect resized)) 0.01))))

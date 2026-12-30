@@ -12,17 +12,18 @@
    [app.common.files.tokens :as cfo]
    [app.common.types.shape.layout :as ctsl]
    [app.common.types.token :as ctt]
+   [app.main.data.clipboard :as dclp]
    [app.main.data.modal :as modal]
-   [app.main.data.workspace.shape-layout :as dwsl]
    [app.main.data.workspace.tokens.application :as dwta]
    [app.main.data.workspace.tokens.library-edit :as dwtl]
+   [app.main.features :as features]
    [app.main.refs :as refs]
    [app.main.store :as st]
    [app.main.ui.components.dropdown :refer [dropdown]]
    [app.main.ui.context :as ctx]
    [app.main.ui.ds.foundations.assets.icon :refer [icon*] :as i]
    [app.main.ui.hooks :as hooks]
-   [app.util.clipboard :as clipboard]
+   [app.main.ui.workspace.sidebar.options.menus.stroke :as stroke]
    [app.util.dom :as dom]
    [app.util.i18n :refer [tr]]
    [app.util.timers :as timers]
@@ -59,9 +60,8 @@
      :selected-pred #(seq (% ids-by-attributes))}))
 
 (defn generic-attribute-actions
-  [attributes title {:keys [token selected-shapes on-update-shape hint allowed-shape-attributes]}]
+  [attributes title {:keys [token selected-shapes hint allowed-shape-attributes]}]
   (let [allowed-attributes (set/intersection attributes allowed-shape-attributes)
-        on-update-shape-fn (or on-update-shape (dwta/get-update-shape-fn token))
 
         {:keys [selected-pred shape-ids]}
         (attribute-actions token selected-shapes allowed-attributes)]
@@ -81,11 +81,11 @@
               :action (fn []
                         (if selected?
                           (st/emit! (dwta/unapply-token unnaply-props))
-                          (st/emit! (dwta/apply-token (assoc props :on-update-shape on-update-shape-fn)))))}))
+                          (st/emit! (dwta/apply-token props))))}))
          allowed-attributes)))
 
 (defn all-or-separate-actions
-  [{:keys [attribute-labels on-update-shape-all on-update-shape hint]}
+  [{:keys [attribute-labels single-events hint]}
    {:keys [token selected-shapes allowed-shape-attributes]}]
   (when-let [attribute-labels (seq (select-keys attribute-labels allowed-shape-attributes))]
     (let [attributes (-> (keys attribute-labels) (set))
@@ -101,7 +101,7 @@
                         :hint hint
                         :action #(if all-selected?
                                    (st/emit! (dwta/unapply-token unnaply-props))
-                                   (st/emit! (dwta/apply-token (assoc props :on-update-shape (or on-update-shape-all on-update-shape)))))})
+                                   (st/emit! (dwta/apply-token props)))})
           single-actions (map (fn [[attr title]]
                                 (let [selected? (selected-pred attr)]
                                   {:title title
@@ -116,14 +116,14 @@
                                                           all-selected? (-> (assoc props :attributes-to-remove attributes)
                                                                             (dwta/apply-token))
                                                           selected? (dwta/unapply-token unnaply-props)
-                                                          :else (-> (assoc props :on-update-shape on-update-shape)
+                                                          :else (-> (assoc props :events single-events)
                                                                     (dwta/apply-token)))]
                                               (st/emit! event))}))
                               attribute-labels)]
       (concat (when all-action [all-action]) single-actions))))
 
 (defn layout-spacing-items
-  [{:keys [token selected-shapes all-attr-labels horizontal-attr-labels vertical-attr-labels on-update-shape hint]}]
+  [{:keys [token selected-shapes all-attr-labels horizontal-attr-labels vertical-attr-labels prepare-shape hint]}]
   (let [horizontal-attrs (into #{} (keys horizontal-attr-labels))
         vertical-attrs (into #{} (keys vertical-attr-labels))
         attrs (set/union horizontal-attrs vertical-attrs)
@@ -146,7 +146,7 @@
                                                      :shape-ids shape-ids}]
                                   (if all-selected?
                                     (st/emit! (dwta/unapply-token unnaply-props))
-                                    (st/emit! (dwta/apply-token (assoc props :on-update-shape on-update-shape))))))}
+                                    (st/emit! (dwta/apply-token (assoc props :prepare-shape prepare-shape))))))}
                      {:title "Horizontal"
                       :selected? horizontal-selected?
                       :action (fn []
@@ -157,7 +157,7 @@
                                               horizontal-selected? (dwta/apply-token (assoc props :attributes-to-remove horizontal-attrs))
                                               :else (dwta/apply-token (assoc props
                                                                              :attributes horizontal-attrs
-                                                                             :on-update-shape on-update-shape)))]
+                                                                             :prepare-shape prepare-shape)))]
                                   (st/emit! event)))}
                      {:title "Vertical"
                       :selected? vertical-selected?
@@ -169,7 +169,7 @@
                                               vertical-selected? (dwta/apply-token (assoc props :attributes-to-remove vertical-attrs))
                                               :else (dwta/apply-token (assoc props
                                                                              :attributes vertical-attrs
-                                                                             :on-update-shape on-update-shape)))]
+                                                                             :prepare-shape prepare-shape)))]
                                   (st/emit! event)))}]
         single-items (map (fn [[attr title]]
                             (let [same-axis-selected? (cond
@@ -192,27 +192,25 @@
                                                       all-selected? (-> (assoc props :attributes-to-remove attrs)
                                                                         (dwta/apply-token))
                                                       selected? (dwta/unapply-token unnaply-props)
-                                                      :else (-> (assoc props :on-update-shape on-update-shape)
+                                                      :else (-> (assoc props :prepare-shape prepare-shape)
                                                                 (dwta/apply-token)))]
                                           (st/emit! event))}))
                           all-attr-labels)]
     (concat multi-items single-items)))
 
-(defn update-shape-layout-padding
-  [value shape-ids attributes]
-  (st/emit!
-   (when (= (count attributes) 1)
-     (dwsl/update-layout shape-ids {:layout-padding-type :multiple}))
-   (dwta/update-layout-padding value shape-ids attributes)))
+(defn- prepare-layout-padding
+  "A single side of padding needs a padding for each side."
+  [shape attributes]
+  (cond-> shape
+    (= (count attributes) 1)
+    (assoc :layout-padding-type :multiple)))
 
-(defn update-shape-layout-margin
-  [value shape-ids attributes]
-  (st/emit!
-   (when (= (count attributes) 1)
-     (dwsl/update-layout shape-ids {:layout-item-margin-type :multiple}))
-   (dwta/update-layout-item-margin value shape-ids attributes)))
-
-
+(defn- prepare-layout-margin
+  "A single side of margin needs a margin for each side."
+  [shape attributes]
+  (cond-> shape
+    (= (count attributes) 1)
+    (assoc :layout-item-margin-type :multiple)))
 
 (defn spacing-attribute-actions
   [{:keys [token selected-shapes allowed-shape-attributes is-selected-inside-layout] :as context-data}]
@@ -229,7 +227,7 @@
                                                                         :p4 "Padding left"}
                                                :vertical-attr-labels {:p1 "Padding top"
                                                                       :p3 "Padding bottom"}
-                                               :on-update-shape update-shape-layout-padding}))
+                                               :prepare-shape prepare-layout-padding}))
         margin-attr-labels {:m1 "Margin top"
                             :m2 "Margin right"
                             :m3 "Margin bottom"
@@ -245,11 +243,10 @@
                                                                        :m4 "Margin left"}
                                               :vertical-attr-labels {:m1 "Margin top"
                                                                      :m3 "Margin bottom"}
-                                              :on-update-shape update-shape-layout-margin}))
+                                              :prepare-shape prepare-layout-margin}))
         gap-items (all-or-separate-actions {:attribute-labels {:column-gap "Column Gap"
                                                                :row-gap "Row Gap"}
-                                            :hint (tr "workspace.tokens.gaps")
-                                            :on-update-shape dwta/update-layout-gap}
+                                            :hint (tr "workspace.tokens.gaps")}
                                            context-data)]
     (->> (concat
           gap-items
@@ -265,35 +262,78 @@
    (concat
     (all-or-separate-actions {:attribute-labels {:width "Width"
                                                  :height "Height"}
-                              :hint (tr "workspace.tokens.size")
-                              :on-update-shape dwta/apply-dimensions-token}
+                              :hint (tr "workspace.tokens.size")}
                              context-data)
     [:separator]
     (all-or-separate-actions {:attribute-labels {:layout-item-min-w "Min Width"
                                                  :layout-item-min-h "Min Height"}
-                              :hint (tr "workspace.tokens.min-size")
-                              :on-update-shape dwta/update-layout-sizing-limits}
+                              :hint (tr "workspace.tokens.min-size")}
                              context-data)
     [:separator]
     (all-or-separate-actions {:attribute-labels {:layout-item-max-w "Max Width"
                                                  :layout-item-max-h "Max Height"}
-                              :hint (tr "workspace.tokens.max-size")
-                              :on-update-shape dwta/update-layout-sizing-limits}
+                              :hint (tr "workspace.tokens.max-size")}
                              context-data))
    (clean-separators)))
 
-(defn update-shape-radius-for-corners
-  [value shape-ids attributes]
-  (st/emit!
-   (ptk/data-event :expand-border-radius)
-   (dwta/update-shape-radius-for-corners value shape-ids attributes)))
+(defn- per-side-stroke-eligible?
+  "Per-side stroke width tokens are only offered for selections made
+  entirely of boards and rectangles, with the feature flag on and the WASM
+  renderer active (the classic renderer ignores per-side widths)."
+  [context-data]
+  (let [shapes (:selected-shapes context-data)]
+    (and (stroke/per-side-stroke-enabled? (:render-wasm context-data))
+         (seq shapes)
+         (every? #(ctt/per-side-stroke-shape? (:type %)) shapes))))
+
+(defn- global-stroke-width-action
+  "Single action that applies the token to the whole stroke width of the
+  selection. It targets the per-side attributes so the design tab keeps
+  showing the token on every side."
+  [{:keys [token selected-shapes]}]
+  (let [attributes ctt/per-side-stroke-width-keys
+        {:keys [all-selected? shape-ids]} (attribute-actions token selected-shapes attributes)]
+    {:title "Stroke Width"
+     :hint (tr "workspace.tokens.stroke-width")
+     :selected? all-selected?
+     :action (fn []
+               (if all-selected?
+                 (st/emit! (dwta/unapply-token {:token-name (:name token)
+                                                :attributes attributes
+                                                :shape-ids shape-ids}))
+                 (st/emit! (dwta/apply-token {:attributes attributes
+                                              :token token
+                                              :shape-ids shape-ids}))))}))
+
+(defn stroke-width-actions
+  "Actions for a stroke width token. Boards and rectangles get the per-side
+  options; any other selection gets a single global action."
+  [context-data]
+  (let [allowed (:allowed-shape-attributes context-data)]
+    (when (seq (set/intersection ctt/stroke-width-keys allowed))
+      (if (per-side-stroke-eligible? context-data)
+        (all-or-separate-actions
+         {:attribute-labels {:stroke-width-top "Top"
+                             :stroke-width-right "Right"
+                             :stroke-width-bottom "Bottom"
+                             :stroke-width-left "Left"}
+          :hint (tr "workspace.tokens.stroke-width")}
+         context-data)
+        [(global-stroke-width-action context-data)]))))
+
+(defn- stroke-width-menu-entries
+  "Entry shown inside the dimensions menu: a submenu for boards and
+  rectangles, or the global action otherwise."
+  [context-data]
+  (if (per-side-stroke-eligible? context-data)
+    [{:title "Stroke Width" :submenu :stroke-width}]
+    (stroke-width-actions context-data)))
 
 (def shape-attribute-actions-map
-  (let [stroke-width (partial generic-attribute-actions #{:stroke-width} "Stroke Width")
-        font-size (partial generic-attribute-actions #{:font-size} "Font Size")
+  (let [font-size (partial generic-attribute-actions #{:font-size} "Font Size")
         letter-spacing (partial generic-attribute-actions #{:letter-spacing} "Letter Spacing")
         font-family (partial generic-attribute-actions #{:font-family} "Font Family")
-        line-height #(generic-attribute-actions #{:line-height} "Line Height" (assoc % :on-update-shape dwta/update-line-height))
+        line-height (partial generic-attribute-actions #{:line-height} "Line Height")
         text-case (partial generic-attribute-actions #{:text-case} "Text Case")
         text-decoration (partial generic-attribute-actions #{:text-decoration} "Text Decoration")
         font-weight (partial generic-attribute-actions #{:font-weight} "Font Weight")
@@ -303,24 +343,23 @@
                                                                            :r4 "Bottom Left"
                                                                            :r3 "Bottom Right"}
                                                         :hint (tr "workspace.tokens.radius")
-                                                        :on-update-shape-all dwta/update-shape-radius
-                                                        :on-update-shape update-shape-radius-for-corners})
+                                                        :single-events [(ptk/data-event :expand-border-radius)]})
         shadow (partial generic-attribute-actions #{:shadow} "Shadow")]
     {:border-radius border-radius
      :color (fn [context-data]
               (concat
-               (generic-attribute-actions #{:fill} "Fill" (assoc context-data :on-update-shape dwta/update-fill :hint (tr "workspace.tokens.color")))
-               (generic-attribute-actions #{:stroke-color} "Stroke" (assoc context-data :on-update-shape dwta/update-stroke-color))))
+               (generic-attribute-actions #{:fill} "Fill" (assoc context-data :hint (tr "workspace.tokens.color")))
+               (generic-attribute-actions #{:stroke-color} "Stroke" context-data)))
      :spacing spacing-attribute-actions
      :sizing sizing-attribute-actions
      :rotation (partial generic-attribute-actions #{:rotation} "Rotation")
      :opacity (partial generic-attribute-actions #{:opacity} "Opacity")
      :number (fn [context-data]
                (concat
-                (generic-attribute-actions #{:rotation} "Rotation" (assoc context-data :on-update-shape dwta/update-rotation))
+                (generic-attribute-actions #{:rotation} "Rotation" context-data)
                 (let [line-height (line-height context-data)]
                   (when (seq line-height) line-height))))
-     :stroke-width stroke-width
+     :stroke-width stroke-width-actions
      :font-size font-size
      :font-family font-family
      :line-height line-height
@@ -338,10 +377,10 @@
                         (when (seq (border-radius context-data))
                           [{:title "Border Radius" :submenu :border-radius}])
                         [:separator]
-                        (stroke-width (assoc context-data :on-update-shape dwta/update-stroke-width))
+                        (stroke-width-menu-entries context-data)
                         [:separator]
-                        (generic-attribute-actions #{:x} "X" (assoc context-data :on-update-shape dwta/update-shape-position :hint (tr "workspace.tokens.axis")))
-                        (generic-attribute-actions #{:y} "Y" (assoc context-data :on-update-shape dwta/update-shape-position)))
+                        (generic-attribute-actions #{:x} "X" (assoc context-data :hint (tr "workspace.tokens.axis")))
+                        (generic-attribute-actions #{:y} "Y" context-data))
                        (clean-separators)))}))
 
 (defn default-actions
@@ -351,7 +390,7 @@
         can-edit-tokens?
         (mf/use-ctx ctx/can-edit-tokens?)
 
-        on-copy-name #(clipboard/to-clipboard (:name token))
+        on-copy-name #(dclp/copy-text (:name token))
         on-duplicate-token #(st/emit! (dwtl/duplicate-token (:id token)))]
     (concat
      []
@@ -514,6 +553,7 @@
         token (mf/deref (refs/workspace-token-in-selected-set token-id))
         token-type (:type token)
         selected-token-set-id (mf/deref refs/selected-token-set-id)
+        render-wasm? (features/use-feature "render-wasm/v1")
 
         selected-shapes
         (mf/with-memo [selected objects]
@@ -528,6 +568,7 @@
      [:& menu-tree {:submenu-offset width
                     :token token
                     :errors errors
+                    :render-wasm render-wasm?
                     :selected-token-set-id selected-token-set-id
                     :selected-shapes selected-shapes
                     :is-selected-inside-layout is-selected-inside-layout

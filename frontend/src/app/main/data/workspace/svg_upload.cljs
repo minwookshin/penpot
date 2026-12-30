@@ -13,6 +13,7 @@
    [app.common.files.helpers :as cfh]
    [app.common.files.shapes-builder :as sb]
    [app.common.svg :as csvg]
+   [app.common.types.container :as ctn]
    [app.common.types.shape-tree :as ctst]
    [app.common.uuid :as uuid]
    [app.main.data.changes :as dch]
@@ -32,6 +33,18 @@
         ext-idx (str/last-index-of filename ".")]
     (if (> ext-idx 0) (subs filename 0 ext-idx) filename)))
 
+(defn valid-media-url?
+  "Checks an absolute HTTP URL without normalizing the original URI."
+  [url]
+  (and (string? url)
+       (boolean (re-find #"^https?://" (str/lower url)))
+       (not (re-find #"[\s\u0000-\u001f\u007f<>\"{}|\\^`]" url))
+       (not (re-find #"%(?![0-9a-fA-F]{2})" url))
+       (try
+         (let [parsed (js/URL. url)]
+           (contains? #{"http:" "https:"} (.-protocol parsed)))
+         (catch :default _ false))))
+
 (defn upload-images
   "Extract all bitmap images inside the svg data, and upload them, associated to the file.
   Return a map {<href> <image-data>}."
@@ -49,9 +62,7 @@
                          (assoc :url href))))))
        (rx/filter (fn [item]
                     (or (contains? item :content)
-                        (let [url (:url item)]
-                          (or (str/starts-with? url "http://")
-                              (str/starts-with? url "https://"))))))
+                        (valid-media-url? (:url item)))))
        (rx/mapcat (fn [item]
                     ;; The upload commands use closed params schemas, so
                     ;; drop the svg-only attrs (:href :width :height) that
@@ -70,7 +81,7 @@
   ([svg-data position]
    (add-svg-shapes nil svg-data position nil))
 
-  ([id svg-data position {:keys [change-selection? ignore-selection?]
+  ([id svg-data position {:keys [change-selection? ignore-selection? frame-id]
                           :or {ignore-selection? false change-selection? true}}]
    (ptk/reify ::add-svg-shapes
      ptk/WatchEvent
@@ -88,14 +99,24 @@
 
                base-id         (:parent-id base)
 
-               frame-id        (if (or selected-frame? (empty? selected)
-                                       (not= :frame (dm/get-in objects [base-id :type])))
-                                 (ctst/top-nested-frame objects position)
-                                 base-id)
+               keep-parent?    (not (or selected-frame? (empty? selected) (nil? base)))
 
-               parent-id       (if (or selected-frame? (empty? selected))
-                                 frame-id
-                                 base-id)
+               frame-id        (or frame-id
+                                   (cond
+                                     (not keep-parent?)
+                                     (ctst/top-nested-frame objects position)
+
+                                     (= :frame (dm/get-in objects [base-id :type]))
+                                     base-id
+
+                                     :else
+                                     (dm/get-in objects [base-id :frame-id])))
+
+               parent-id       (if keep-parent? base-id frame-id)
+               parent-id       (:id (ctn/get-first-valid-parent objects parent-id))
+               frame-id        (if (cfh/frame-shape? objects parent-id)
+                                 parent-id
+                                 (dm/get-in objects [parent-id :frame-id]))
 
                [new-shape new-children]
                (sb/create-svg-shapes id svg-data position objects frame-id parent-id selected true)
@@ -128,4 +149,3 @@
            (js/console.error cause)
            (rx/throw (ex/error :type :svg-parser
                                :hint (ex-message cause)))))))))
-

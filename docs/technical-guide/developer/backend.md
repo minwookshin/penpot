@@ -95,6 +95,49 @@ Examples:
 
 **NOTE**: if table name has more than one word, we still use <code class="language-text">-</code> as a separator.
 
+### Large tables
+
+A migration runs inside a single transaction, so it cannot use `CONCURRENTLY`,
+and a `CREATE INDEX` in a migration locks the table against writes until the
+whole run commits.
+
+Write the migration as plain, idempotent SQL: `ADD COLUMN IF NOT EXISTS`,
+`CREATE INDEX IF NOT EXISTS`, and `DROP CONSTRAINT IF EXISTS` followed by
+`ADD CONSTRAINT`. Do not encode shape checks as `pg_catalog` introspection.
+They are easy to get wrong (forgetting `NOT condeferred` accepts an
+`INITIALLY DEFERRED` foreign key, which moves the integrity check to commit) and
+they duplicate what the runbook can verify by hand.
+
+On a large table, build the column and the index out of band before deploying,
+with `CREATE INDEX CONCURRENTLY` on its own (never inside a transaction block).
+A partitioned table cannot take `CREATE INDEX CONCURRENTLY` on the parent: build
+the index on each partition, create the parent index with
+`CREATE INDEX ... ON ONLY`, and attach every partition with
+`ALTER INDEX ... ATTACH PARTITION`. An interrupted concurrent build leaves the
+index `INVALID`: drop it and retry. `CREATE INDEX IF NOT EXISTS` matches the
+name, not the definition, so the runbook verifies `pg_index.indisvalid`, that
+the index has no predicate or expression, and that every partition is attached.
+
+A validated foreign key is the other expensive DDL: `ADD FOREIGN KEY` runs as an
+`ALTER TABLE`, so it takes `ACCESS EXCLUSIVE` on the referencing table and
+`SHARE ROW EXCLUSIVE` on the referenced one, and it scans the whole referencing
+table. `NOT VALID` on a partitioned table is only available since PostgreSQL 18.
+A reference that a GC task resolves must be `DEFERRABLE INITIALLY IMMEDIATE`,
+never `INITIALLY DEFERRED`: the immediate check fires inside the transaction
+that catches the violation and retries; the deferred one fires at commit,
+outside the catch.
+
+The runbook verifies the end state (columns, pending rows, indexes, and constraints) before the target serves traffic. Register a step in `migrations` at the point the runbook specifies: the registry entry skips the automatic migration at startup but does not apply its SQL.
+
+A backfill that removes a key an old reader uses (for example a JSONB pointer
+that the previous GC scans) must run with the old code stopped. Otherwise the
+old reader loses the reference and can delete a live object, and the rows it
+writes in the meantime miss the backfill.
+
+`ADD COLUMN` takes a brief `ACCESS EXCLUSIVE` even when it changes nothing. A
+migration accepts that lock; a deployment that cannot take it runs the runbook
+and marks the step as applied.
+
 If you need to have a global overview of the all schema of the database you can extract it
 using postgresql:
 
@@ -102,6 +145,30 @@ using postgresql:
 # (in the devenv environment)
 pg_dump -h postgres -s  > schema.sql
 ```
+
+## File history bases
+
+`file` owns the live `(revn, vern)` and `file_data` (`type = 'main'`) stores the live document. The head trigger mirrors the counters on `file_branch`. The same branch row holds `replay_base_revn` and `replay_base_vern`: the cursor of the installed base, not proof that later revisions can be replayed. Both are null for a file without an established base. File metadata does not store the replay base.
+
+`revn` orders revisions; `vern` distinguishes the current base from the one it replaced. A History restore increments the live `vern` under the file lock. It is a signed 32-bit counter: `2147483647` wraps to `-2147483648`. Compare `vern` for equality, not order. Existing files keep their value until the next restore; the upgrade does not renumber files or historical revisions.
+
+A Genesis (base revision) starts a new change sequence. Its `file_change` row has `kind = 2` and `base_source_change_id` points to the history row that supplied the starting state. The reference stays within the file. The schema accepts either a snapshot or a revision as the source; `Restore` in P7.1 selects only snapshots of `main`. The source kind lives on the source row. The base records the installed format version, features, and ordered migrations, and its paired `file_data` row has no blob or external object. The foreign keys protect the source and its payload from independent physical deletion, not from being marked for deletion, and do not guarantee that referenced fragments or media are available.
+
+Each new revision records its effective `vern` in `file_change`; the migration leaves older rows and snapshots without a recorded value. For example, if the file is at `(2, 0)` and you restore snapshot `S0`, revision `3` points to `S0` and records `vern = 1`. The branch's new replay base is `(3, 1)`, and the next ordinary revision also records `vern = 1`. Advancing the branch base leaves those historical values in place. A historical `vern` does not prove that the revision contains replayable changes.
+
+New files, including duplicates and imports, start at `(0, 0)` with a `system` snapshot and a base revision. A restore writes a base revision at the next live revision and points to the selected snapshot without copying it. In P7.1, the first accepted editor save of a file without a base normally creates a snapshot of the saved result and records a base revision instead of retaining that save's commits. The save still returns the ordinary acknowledgement and publishes the normal WebSocket edit. A later read cannot replay across the base; it needs a full file read. An occupied destination snapshot slot preserves the ordinary save and leaves adoption for a later save.
+
+The v3 importer ignores `deleted-at` from the source package. It imports the file as active and records its base from the final stored document after remapping its references.
+
+Base snapshots created by the writers have no expiry and do not count toward the user snapshot quota unless promoted. P7.1 does not certify replay deltas or enable `file-catch-up`. Keep offload disabled until it can skip the base revisions that have no blob. The rolling runbook must apply and verify the same schema as the automatic migration before the target build serves traffic.
+
+The debug repair action (`/dbg/actions/file-repair`) does not create a backup snapshot. In P7.1 it also does not record a reproducible revision for the repair. It leaves existing snapshots and revisions in place.
+
+## File save acceptance
+
+`update-file-v2` applies and validates the whole batch first, so a later commit can fix a problem introduced by an earlier one. If the batch fails because of an edit and repair cannot save it, the server uses bisection to look for an applied and validated prefix. It may keep a shorter valid prefix, or none, because a failed intermediate prefix can hide a longer valid one. The `written` array identifies the revision the save produced, if any; `rejected` lists the suffix the server did not save.
+
+A failure reading file data is not a rejection of the edit. The request fails without saving or publishing a prefix. A temporary Storage failure can return HTTP 503; missing or undecodable bytes do not qualify for retry.
 
 ## Linter ##
 

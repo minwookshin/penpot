@@ -19,6 +19,7 @@
    [app.http.errors :as errors]
    [app.http.link-preview :as-alias link-preview]
    [app.http.management :as mgmt]
+   [app.http.mcp-oauth :as-alias mcp-oauth]
    [app.http.middleware :as mw]
    [app.http.security :as sec]
    [app.http.session :as session]
@@ -28,11 +29,17 @@
    [app.rpc :as-alias rpc]
    [app.setup :as-alias setup]
    [integrant.core :as ig]
+   [promesa.exec :as px]
    [reitit.core :as r]
    [reitit.middleware :as rr]
    [yetti.adapter :as yt]
    [yetti.request :as yreq]
-   [yetti.response :as-alias yres]))
+   [yetti.response :as-alias yres])
+  (:import
+   io.undertow.server.ConnectorStatistics
+   io.undertow.Undertow
+   io.undertow.Undertow$ListenerInfo
+   org.xnio.management.XnioWorkerMXBean))
 
 (declare router-handler)
 
@@ -45,6 +52,84 @@
    ::host "0.0.0.0"
    ::max-body-size 367001600 ; default 350 MiB
    })
+
+(def ^:private metrics-sample-interval-ms 15000)
+
+(defn sample-worker-metrics
+  "Publishes the current state of the xnio worker thread pool (the
+  request dispatch queue and its threads) as gauges. The pool size is the
+  signal to watch: the busy thread count of this MXBean stays at zero with
+  threads blocked inside a concurrency limiter, so it is not published."
+  [metrics ^XnioWorkerMXBean mxbean]
+  (let [queue-size (.getWorkerQueueSize mxbean)
+        pool-size  (.getWorkerPoolSize mxbean)
+        max-size   (.getMaxWorkerPoolSize mxbean)]
+
+    ;; negative values are missing measurements, not zeros: the xnio MXBean
+    ;; may transiently report -1.
+    (when (>= queue-size 0)
+      (mtx/run! metrics :id :http-worker-queue-size :val queue-size))
+
+    (when (>= pool-size 0)
+      (mtx/run! metrics :id :http-worker-pool-size :val pool-size))
+
+    (when (>= max-size 0)
+      (mtx/run! metrics :id :http-worker-max-pool-size :val max-size))))
+
+(defn sample-connector-metrics
+  "Publishes the current state of the http listener connection
+  statistics. Undertow exposes absolute totals, so counters are
+  published as deltas of the last seen values (the atom state holds the
+  last observed totals). When a delta comes back negative (mainly
+  because the underlying counters were reset) the counter is skipped
+  and the reference updated."
+  [metrics state ^ConnectorStatistics cs]
+  (let [{:keys [last-requests last-errors]} (deref state)
+        total-requests (.getRequestCount cs)
+        total-errors   (.getErrorCount cs)
+        delta-requests (max 0 (- total-requests last-requests))
+        delta-errors   (max 0 (- total-errors last-errors))]
+
+    (when (pos? delta-requests)
+      (mtx/run! metrics :id :http-connector-requests-total :inc delta-requests))
+
+    (when (pos? delta-errors)
+      (mtx/run! metrics :id :http-connector-errors-total :inc delta-errors))
+
+    (mtx/run! metrics
+              :id :http-connector-active-connections
+              :val (.getActiveConnections cs))
+
+    (swap! state merge {:last-requests total-requests
+                        :last-errors total-errors})))
+
+(defn sample-http-metrics
+  "Samples the current state of the http server: worker thread pool
+  state and listener connection statistics. Called periodically by a
+  sampler that starts together with the server."
+  [metrics state ^Undertow server]
+  (try
+    (when-let [mxbean (some-> server (.getWorker) (.getMXBean))]
+      (sample-worker-metrics metrics mxbean))
+
+    (when-let [^Undertow$ListenerInfo listener (some-> server (.getListenerInfo) (first))]
+      (when-let [cs (.getConnectorStatistics listener)]
+        (sample-connector-metrics metrics state cs)))
+
+    (catch Exception cause
+      (l/warn :msg "unexpected error on http metrics sampling"
+              :cause cause))))
+
+(defn create-metrics-sampler
+  "Creates a daemon scheduler that periodically samples the state of
+  the http server and publishes it as metrics, in the shape shared by
+  `app.metrics/create-sampler`: a single thread, and an unexpected error
+  on one sample does not cancel the following runs."
+  [^Undertow server metrics]
+  (let [state (atom {:last-requests 0 :last-errors 0})]
+    (mtx/create-sampler metrics-sample-interval-ms
+                        (fn [] (sample-http-metrics metrics state server))
+                        {:name "http-metrics"})))
 
 (defmethod ig/expand-key ::server
   [k v]
@@ -84,6 +169,7 @@
          :xnio/io-threads (::io-threads cfg)
          :xnio/max-worker-threads (::max-worker-threads cfg)
          :ring/compat :ring2
+         :server/statistics true
          :events/on-dispatch on-dispatch
          :socket/backlog 4069}
 
@@ -99,13 +185,17 @@
           (throw (UnsupportedOperationException. "handler or router are required")))
 
         server
-        (yt/server handler (d/without-nils options))]
+        (yt/start! (yt/server handler (d/without-nils options)))
 
-    (assoc cfg ::server (yt/start! server))))
+        sampler
+        (create-metrics-sampler server metrics)]
+
+    (assoc cfg ::server server ::metrics-sampler sampler)))
 
 (defmethod ig/halt-key! ::server
-  [_ {:keys [::server ::port] :as cfg}]
+  [_ {:keys [::metrics-sampler ::server ::port] :as cfg}]
   (l/info :msg "stopping http server" :port port)
+  (px/shutdown-now metrics-sampler)
   (yt/stop! server))
 
 (defn- not-found-handler
@@ -149,6 +239,7 @@
    [::ws/routes schema:routes]
    [::rpc/routes schema:routes]
    [::oidc/routes schema:routes]
+   [::mcp-oauth/routes schema:routes]
    [::assets/routes schema:routes]
    [::link-preview/routes schema:routes]
    [::debug/routes schema:routes]
@@ -157,25 +248,34 @@
    [::mgmt/routes schema:routes]
    ::session/manager
    ::setup/props
+   ::mtx/metrics
    ::db/pool])
 
 (defmethod ig/assert-key ::router
   [_ params]
   (assert (sm/check schema:router-params params)))
 
+(defn- root-middleware
+  "Middleware chain for routes under the root group. MCP OAuth uses its
+  own chain. Defined as a function so tests can check that the trusted-origin
+  middleware is registered and wraps the middleware that follows it."
+  [cfg]
+  [[mw/server-timing]
+   [mw/trusted-origin]
+   [sec/sec-fetch-metadata]
+   [mw/params]
+   [mw/format-response]
+   [mw/auth {:bearer (partial session/decode-token cfg)
+             :cookie (partial session/decode-token cfg)
+             :token  (partial actoken/decode-token cfg)}]
+   [mw/parse-request (::mtx/metrics cfg)]
+   [mw/errors errors/handle]
+   [mw/restrict-methods]])
+
 (defmethod ig/init-key ::router
   [_ cfg]
   (rr/router
-   [["" {:middleware [[mw/server-timing]
-                      [sec/sec-fetch-metadata]
-                      [mw/params]
-                      [mw/format-response]
-                      [mw/auth {:bearer (partial session/decode-token cfg)
-                                :cookie (partial session/decode-token cfg)
-                                :token  (partial actoken/decode-token cfg)}]
-                      [mw/parse-request]
-                      [mw/errors errors/handle]
-                      [mw/restrict-methods]]}
+   [["" {:middleware (root-middleware cfg)}
 
      (::mtx/routes cfg)
      (::assets/routes cfg)
@@ -190,4 +290,7 @@
 
      (::ws/routes cfg)
      (::oidc/routes cfg)
-     (::rpc/routes cfg)]]))
+     (::rpc/routes cfg)]
+    ;; OAuth owns form parsing, protocol JSON names and cross-origin handling;
+    ;; it must not inherit the RPC transformations and session middleware above.
+    (::mcp-oauth/routes cfg)]))

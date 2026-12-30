@@ -1,13 +1,12 @@
 ---
 name: create-commit
-description: Stage, review, and commit files following Penpot commit conventions.
+description: Stage, review, and commit files following the project's commit conventions.
+slash: true
 ---
 
 # Skill: create-commit
 
-Produce a git commit that follows Penpot's commit message conventions. This
-skill owns the commit format, staging review, and safety checks — it does not
-implement features or push.
+Produce a git commit that follows the project's commit message conventions. This skill handles staging review and safety checks — it does not implement features or push.
 
 ## When to Use
 
@@ -16,43 +15,23 @@ implement features or push.
 
 ## Required Reading
 
-Before drafting any commit, read `mem:workflow/creating-commits` end-to-end. It
-is the authoritative source for the commit message format, the emoji menu,
-subject/body limits, and the `AI-assisted-by` trailer. Follow it exactly.
+Before drafting any commit, follow the project's required memory reads (`AGENTS.md` first) and read the commit flow it declares, when it declares one, end-to-end; that declaration is authoritative for format, emoji menu, subject/body limits, trailers, and any checker. If the project declares no commit flow, infer the style from recent commits (`git log --oneline -20` plus a few full messages): mirror their subject shape, body wrapping, and trailers, and do not invent an emoji prefix or an `AI-assisted-by` trailer the history does not show.
 
 ## Iron Rules (non-negotiable)
 
-1. **Wrap every body line at 76 characters or fewer.** Count characters, do
-   not eyeball. Exceptions: `Signed-off-by:` / `AI-assisted-by:` trailers and
-   lines carrying a URL. This is the rule agents skip most often.
-2. **Subject ≤70 chars**, imperative, capitalized, no trailing period.
-3. **Blank line between subject and body.**
-4. **Run `./scripts/check-commit` and require exit code 0.** It mechanically
-   checks rules 1–3. A non-zero exit is a hard blocker: fix the message and
-   re-commit. Never report the commit as done with a failing checker.
+Follow the message rules and exceptions the project declares. **Run the project's declared commit checker when it has one and require exit code 0.** A non-zero exit is a hard blocker: fix the message and re-check it before reporting success.
 
 ## Workflow
 
-1. **Stage the files** specified by the calling context. Do not ask for
-   confirmation.
-2. Run `git diff --staged` to review the content. If you see secrets (API keys,
-   tokens, passwords, private keys, `.env` values), debug prints, or anything
-   that does not match the stated intent, **STOP** and tell the user before
-   committing.
-3. Draft the message following the format in the memory doc, wrapping the body
-   at 76 characters per line, and run:
+1. **Stage the files** specified by the calling context. Do not ask for confirmation.
+2. Run `git diff --staged` to review the content. If you see secrets (API keys, tokens, passwords, private keys, `.env` values), debug prints, or anything that does not match the stated intent, **STOP** and tell the user before committing.
+3. Draft the message following the declared format, and run:
    ```bash
    git commit -m "<subject>" -m "<body>"
    ```
    (or `git commit -F -` if the body has unusual characters).
-4. **Verify the message with the checker**:
-   ```bash
-   ./scripts/check-commit
-   ```
-   If it fails, amend the message (`git commit --amend`) until it passes. Do
-   not finish with a failing checker.
-5. The `AI-assisted-by` trailer value is provided by the calling context — use
-   it verbatim.
+4. **Verify the message with the declared checker**, when the project has one. If it fails, amend the message (`git commit --amend`) until it passes. Do not finish with a failing checker.
+5. When adding an `AI-assisted-by` trailer (only when the project declares or shows one), use the canonical model ID from the calling context as a bare lowercase slug (for example, `gpt-6.1-terra`), without a provider prefix or display name. Do not guess the ID.
 
 ## Constraints
 
@@ -61,5 +40,6 @@ subject/body limits, and the `AI-assisted-by` trailer. Follow it exactly.
 - Do not pass `--author`. Author identity comes from the local git config.
 - Do not amend a commit you did not create in this session, unless explicitly asked.
 - Do not bypass pre-commit hooks (`--no-verify`) unless explicitly asked.
+- Add `Co-authored-by:` only for a human co-author. AI providers, agents and bots are rejected by declared checkers; for AI participation use the trailer format the project declares.
 - Do not add untracked files that were not created in this session.
-- Do not skip the `scripts/check-commit` verification step (Iron Rule 4).
+- Do not skip the declared commit-checker verification step, when the project declares one.

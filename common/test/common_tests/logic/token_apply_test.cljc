@@ -8,6 +8,8 @@
   (:require
    [app.common.data :as d]
    [app.common.files.changes-builder :as pcb]
+   [app.common.geom.point :as gpt]
+   [app.common.geom.shapes :as gsh]
    [app.common.logic.shapes :as cls]
    [app.common.test-helpers.compositions :as tho]
    [app.common.test-helpers.files :as thf]
@@ -15,6 +17,7 @@
    [app.common.test-helpers.shapes :as ths]
    [app.common.test-helpers.tokens :as tht]
    [app.common.types.container :as ctn]
+   [app.common.types.modifiers :as ctm]
    [app.common.types.text :as txt]
    [app.common.types.token :as cto]
    [app.common.types.tokens-lib :as ctob]
@@ -110,7 +113,7 @@
       (tht/apply-token-to-shape :frame1 "token-radius" [:r1 :r2 :r3 :r4] [:r1 :r2 :r3 :r4] 10)
       (tht/apply-token-to-shape :frame1 "token-rotation" [:rotation] [:rotation] 30)
       (tht/apply-token-to-shape :frame1 "token-opacity" [:opacity] [:opacity] 0.7)
-      (tht/apply-token-to-shape :frame1 "token-stroke-width" [:stroke-width] [:stroke-width] 2)
+      (tht/apply-token-to-shape :frame1 "token-stroke-width" cto/per-side-stroke-width-keys [:stroke-width] 2)
       (tht/apply-token-to-shape :frame1 "token-color" [:stroke-color] [:stroke-color] "#00ff00")
       (tht/apply-token-to-shape :frame1 "token-color" [:fill] [:fill] "#00ff00")
       (tht/apply-token-to-shape :frame1 "token-dimensions" [:width :height] [:width :height] 100)
@@ -261,7 +264,7 @@
                                                       (cto/unapply-tokens-from-shape [:r1 :r2 :r3 :r4])
                                                       (cto/unapply-tokens-from-shape [:rotation])
                                                       (cto/unapply-tokens-from-shape [:opacity])
-                                                      (cto/unapply-tokens-from-shape [:stroke-width])
+                                                      (cto/unapply-tokens-from-shape cto/per-side-stroke-width-keys)
                                                       (cto/unapply-tokens-from-shape [:stroke-color])
                                                       (cto/unapply-tokens-from-shape [:fill])
                                                       (cto/unapply-tokens-from-shape [:width :height])))
@@ -364,6 +367,206 @@
     (t/is (= (count applied-tokens-text') 0))
     (t/is (= (count applied-tokens-circle') 0))))
 
+(t/deftest unapply-the-token-of-the-corner-a-flipped-shape-shows
+  (let [file    (-> (thf/sample-file :file1)
+                    (ths/add-sample-shape :rect :type :rect :flip-x true
+                                          :applied-tokens {:r1 "radius.s"}))
+        page    (thf/current-page file)
+        rect    (ths/get-shape file :rect)
+        ;; the stored corner a flipped shape shows as its first one
+        changes (-> (pcb/empty-changes nil)
+                    (pcb/with-page page)
+                    (pcb/with-objects (:objects page))
+                    (cls/generate-update-shapes [(:id rect)] #(assoc % :r2 8) (:objects page) {}))
+        rect'   (ths/get-shape (thf/apply-changes file changes) :rect)]
+    (t/is (= 8 (:r2 rect')))
+    (t/is (empty? (:applied-tokens rect')))))
+
+(t/deftest a-flip-moves-a-radius-token-with-its-corner
+  (let [file    (-> (thf/sample-file :file1)
+                    (ths/add-sample-shape :rect :type :rect :r1 8
+                                          :applied-tokens {:r1 "radius.s"}))
+        page    (thf/current-page file)
+        rect    (ths/get-shape file :rect)
+        flip    #(gsh/transform-shape % (ctm/resize-modifiers (gpt/point -1 1) (gsh/shape->center %)))
+        changes (-> (pcb/empty-changes nil)
+                    (pcb/with-page page)
+                    (pcb/with-objects (:objects page))
+                    (cls/generate-update-shapes [(:id rect)] flip (:objects page) {:attrs ctm/transform-attrs}))
+        rect'   (ths/get-shape (thf/apply-changes file changes) :rect)]
+    ;; the corner it stores as the first shows second once flipped
+    (t/is (true? (:flip-x rect')))
+    (t/is (= 8 (:r1 rect')))
+    (t/is (= {:r2 "radius.s"} (:applied-tokens rect')))))
+
+(t/deftest unapply-only-changed-per-side-token
+  (let [file    (-> (setup-file)
+                    (tht/apply-token-to-shape :frame1 "token-stroke-width"
+                                              [:stroke-width-right] [:stroke-width] 2))
+        page    (thf/current-page file)
+        frame1  (ths/get-shape file :frame1)
+
+        changes (-> (-> (pcb/empty-changes nil)
+                        (pcb/with-page page)
+                        (pcb/with-objects (:objects page)))
+                    (cls/generate-update-shapes [(:id frame1)]
+                                                (fn [shape]
+                                                  (ctn/set-shape-attr
+                                                   shape :strokes
+                                                   (assoc-in (:strokes shape) [0 :stroke-width-top] 5)))
+                                                (:objects page)
+                                                {:changed-sub-attr [:stroke-width-top :stroke-width]}))
+
+        file'   (thf/apply-changes file changes)
+        frame1' (ths/get-shape file' :frame1)]
+
+    (t/testing "a token on an untouched side is preserved"
+      (t/is (= (:stroke-width-right (:applied-tokens frame1')) "token-stroke-width")))
+
+    (t/testing "the other sides have no token"
+      (t/is (nil? (:stroke-width-top (:applied-tokens frame1'))))
+      (t/is (nil? (:stroke-width-bottom (:applied-tokens frame1'))))
+      (t/is (nil? (:stroke-width-left (:applied-tokens frame1')))))))
+
+(t/deftest unapply-not-triggered-when-editing-a-later-stroke
+  (let [;; Apply a token to the first stroke, then add a second one.
+        file    (-> (setup-file)
+                    (tht/apply-token-to-shape :frame1 "token-stroke-width"
+                                              [:stroke-width-top] [:stroke-width] 2))
+        strokes (:strokes (ths/get-shape file :frame1))
+        file    (ths/update-shape file :frame1 :strokes
+                                  (conj strokes {:stroke-alignment :inner
+                                                 :stroke-style :solid
+                                                 :stroke-color "#000000"
+                                                 :stroke-opacity 1
+                                                 :stroke-width 3}))
+        page    (thf/current-page file)
+        frame1  (ths/get-shape file :frame1)
+
+        changes (-> (-> (pcb/empty-changes nil)
+                        (pcb/with-page page)
+                        (pcb/with-objects (:objects page)))
+                    (cls/generate-update-shapes [(:id frame1)]
+                                                (fn [shape]
+                                                  (-> shape
+                                                      (ctn/set-shape-attr :strokes
+                                                                          (-> (:strokes shape)
+                                                                              (assoc-in [1 :stroke-width-top] 7)
+                                                                              (assoc-in [1 :stroke-width] 7)))))
+                                                (:objects page)
+                                                {:changed-sub-attr [:stroke-width-top :stroke-width]
+                                                 :changed-item-index 1}))
+
+        file'   (thf/apply-changes file changes)
+        frame1' (ths/get-shape file' :frame1)]
+
+    (t/testing "the token on the first stroke is preserved"
+      (t/is (= (:stroke-width-top (:applied-tokens frame1')) "token-stroke-width")))
+
+    (t/testing "the edited second stroke gets the new value"
+      (t/is (= 7 (get-in frame1' [:strokes 1 :stroke-width-top]))))
+
+    (t/testing "the first stroke is untouched"
+      (t/is (= 2 (get-in frame1' [:strokes 0 :stroke-width]))))))
+
+(t/deftest unapply-still-triggered-when-editing-the-first-stroke
+  (let [file    (-> (setup-file)
+                    (tht/apply-token-to-shape :frame1 "token-stroke-width"
+                                              [:stroke-width-top] [:stroke-width] 2))
+        page    (thf/current-page file)
+        frame1  (ths/get-shape file :frame1)
+
+        changes (-> (-> (pcb/empty-changes nil)
+                        (pcb/with-page page)
+                        (pcb/with-objects (:objects page)))
+                    (cls/generate-update-shapes [(:id frame1)]
+                                                (fn [shape]
+                                                  (-> shape
+                                                      (ctn/set-shape-attr :strokes
+                                                                          (assoc-in (:strokes shape) [0 :stroke-width-top] 5))))
+                                                (:objects page)
+                                                {:changed-sub-attr [:stroke-width-top :stroke-width]
+                                                 :changed-item-index 0}))
+
+        file'   (thf/apply-changes file changes)
+        frame1' (ths/get-shape file' :frame1)]
+
+    (t/testing "editing the first stroke does unapply its token"
+      (t/is (nil? (:stroke-width-top (:applied-tokens frame1')))))))
+
+(t/deftest unapply-not-triggered-when-reordering-later-strokes
+  (let [;; Apply a token to the first stroke, then add two more.
+        file    (-> (setup-file)
+                    (tht/apply-token-to-shape :frame1 "token-stroke-width"
+                                              [:stroke-width-top] [:stroke-width] 2))
+        strokes (:strokes (ths/get-shape file :frame1))
+        file    (ths/update-shape file :frame1 :strokes
+                                  (into strokes
+                                        [{:stroke-alignment :inner
+                                          :stroke-style :solid
+                                          :stroke-color "#111111"
+                                          :stroke-opacity 1
+                                          :stroke-width 3}
+                                         {:stroke-alignment :inner
+                                          :stroke-style :solid
+                                          :stroke-color "#222222"
+                                          :stroke-opacity 1
+                                          :stroke-width 4}]))
+        page    (thf/current-page file)
+        frame1  (ths/get-shape file :frame1)
+
+        changes (-> (-> (pcb/empty-changes nil)
+                        (pcb/with-page page)
+                        (pcb/with-objects (:objects page)))
+                    (cls/generate-update-shapes [(:id frame1)]
+                                                (fn [shape]
+                                                  (-> shape
+                                                      (ctn/set-shape-attr :strokes
+                                                                          (d/reorder (:strokes shape) 1 3))))
+                                                (:objects page)
+                                                {:attrs [:strokes]}))
+
+        file'   (thf/apply-changes file changes)
+        frame1' (ths/get-shape file' :frame1)]
+
+    (t/testing "the token on the first stroke is preserved"
+      (t/is (= (:stroke-width-top (:applied-tokens frame1')) "token-stroke-width")))
+
+    (t/testing "the second and third strokes are swapped"
+      (t/is (= "#222222" (get-in frame1' [:strokes 1 :stroke-color])))
+      (t/is (= "#111111" (get-in frame1' [:strokes 2 :stroke-color]))))))
+
+(t/deftest unapply-triggered-when-reordering-first-stroke
+  (let [file    (-> (setup-file)
+                    (tht/apply-token-to-shape :frame1 "token-stroke-width"
+                                              [:stroke-width-top] [:stroke-width] 2))
+        strokes (:strokes (ths/get-shape file :frame1))
+        file    (ths/update-shape file :frame1 :strokes
+                                  (conj strokes {:stroke-alignment :inner
+                                                 :stroke-style :solid
+                                                 :stroke-color "#111111"
+                                                 :stroke-opacity 1
+                                                 :stroke-width 3}))
+        page    (thf/current-page file)
+        frame1  (ths/get-shape file :frame1)
+
+        changes (-> (-> (pcb/empty-changes nil)
+                        (pcb/with-page page)
+                        (pcb/with-objects (:objects page)))
+                    (cls/generate-update-shapes [(:id frame1)]
+                                                (fn [shape]
+                                                  (-> shape
+                                                      (ctn/set-shape-attr :strokes
+                                                                          (d/reorder (:strokes shape) 0 2))))
+                                                (:objects page)
+                                                {:attrs [:strokes]}))
+
+        file'   (thf/apply-changes file changes)
+        frame1' (ths/get-shape file' :frame1)]
+
+    (t/testing "moving the first stroke away unapplies its token"
+      (t/is (nil? (:stroke-width-top (:applied-tokens frame1')))))))
+
 (t/deftest dont-unapply-automatic-when-null-change
   (let [;; ==== Setup
         file    (-> (setup-file)
@@ -400,3 +603,95 @@
 
     ;; ==== Check
     (t/is (= (count applied-tokens-text') 3))))
+(defn- move-shapes
+  "`file` with the shapes `labels` moved 50 to the right, as moving them in
+  the workspace does. With `skip-local?` the builder doesn't apply the
+  changes to its objects, as a move of the render engine does."
+  [file labels & {:keys [skip-local?]}]
+  (let [page    (thf/current-page file)
+        ids     (mapv #(:id (ths/get-shape file %)) labels)
+        changes (-> (pcb/empty-changes nil)
+                    (pcb/with-page page)
+                    (pcb/with-objects (:objects page))
+                    (pcb/skip-local (boolean skip-local?))
+                    (cls/generate-update-shapes ids
+                                                #(gsh/move % (gpt/point 50 0))
+                                                (:objects page)
+                                                {}))]
+    (thf/apply-changes file changes)))
+
+(t/deftest moving-a-board-keeps-the-position-tokens-of-its-children
+  (let [file  (-> (setup-file)
+                  (tho/add-frame-with-child :board :child)
+                  (tht/apply-token-to-shape :board "token-dimensions" [:x] [:x] 100)
+                  (tht/apply-token-to-shape :child "token-dimensions" [:x] [:x] 100))
+        moved (move-shapes file [:board :child])
+        alone (move-shapes file [:child])]
+    (t/is (= {:x "token-dimensions"} (:applied-tokens (ths/get-shape moved :child)))
+          "the child stays at the same place in the board")
+    (t/is (empty? (:applied-tokens (ths/get-shape moved :board)))
+          "the board moved in its parent")
+    (t/is (empty? (:applied-tokens (ths/get-shape alone :child)))
+          "the child moved in the board")))
+
+(t/deftest a-move-not-applied-locally-unapplies-the-position-tokens
+  (let [file  (-> (setup-file)
+                  (tho/add-frame-with-child :board :child)
+                  (tht/apply-token-to-shape :board "token-dimensions" [:x] [:x] 100)
+                  (tht/apply-token-to-shape :child "token-dimensions" [:x] [:x] 100))
+        moved (move-shapes file [:board :child] :skip-local? true)
+        alone (move-shapes file [:child] :skip-local? true)]
+    (t/is (= {:x "token-dimensions"} (:applied-tokens (ths/get-shape moved :child)))
+          "the child stays at the same place in the board")
+    (t/is (empty? (:applied-tokens (ths/get-shape moved :board)))
+          "the board moved in its parent")
+    (t/is (empty? (:applied-tokens (ths/get-shape alone :child)))
+          "the child moved in the board")))
+
+(defn- setup-copy-with-radius-token
+  "A component whose main child applies the radius token, and a copy of it."
+  []
+  (let [file (-> (setup-file)
+                 (tho/add-simple-component-with-copy :component1 :main-root :main-child :copy-root
+                                                     :main-child-params {:r1 10 :r2 10 :r3 10 :r4 10
+                                                                         :applied-tokens {:r1 "token-radius" :r2 "token-radius"
+                                                                                          :r3 "token-radius" :r4 "token-radius"}}))
+        copy (ths/get-shape file :copy-root)]
+    (thi/set-id! :copy-child (first (:shapes copy)))
+    file))
+
+(defn- update-copy-child
+  [file f]
+  (let [page (thf/current-page file)]
+    (thf/apply-changes file
+                       (cls/generate-update-shapes (pcb/empty-changes nil (:id page))
+                                                   #{(thi/id :copy-child)}
+                                                   f
+                                                   (:objects page)
+                                                   {}))))
+
+(t/deftest taking-a-token-off-a-copy-authors-its-group
+  (let [file  (update-copy-child (setup-copy-with-radius-token)
+                                 #(cto/unapply-tokens-from-shape % [:r1 :r2 :r3 :r4]))
+        child (ths/get-shape file :copy-child)]
+    (t/is (empty? (:applied-tokens child)))
+    (t/is (= #{:radius-group} (:touched child)))))
+
+(t/deftest applying-a-token-on-a-copy-authors-its-group
+  (let [file  (update-copy-child (setup-copy-with-radius-token)
+                                 #(assoc % :applied-tokens {:r1 "token-radius" :r2 "token-radius"
+                                                            :r3 "token-radius" :r4 "token-radius"
+                                                            :rotation "token-rotation"}))
+        child (ths/get-shape file :copy-child)]
+    (t/is (contains? (:touched child) :geometry-group))
+    (t/is (not (contains? (:touched child) :radius-group)))))
+
+(t/deftest a-copy-that-took-a-token-off-keeps-it-off
+  (let [file  (-> (setup-copy-with-radius-token)
+                  (update-copy-child #(cto/unapply-tokens-from-shape % [:r1 :r2 :r3 :r4]))
+                  (tho/update-bottom-color :main-child "#00ff00" :propagate-fn #(tho/propagate-component-changes % :component1)))
+        child (ths/get-shape file :copy-child)]
+    ;; other groups still follow the main
+    (t/is (= "#00ff00" (-> child :fills first :fill-color)))
+    (t/is (empty? (select-keys (:applied-tokens child) [:r1 :r2 :r3 :r4])))
+    (t/is (= 10 (:r1 child)))))

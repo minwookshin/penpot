@@ -17,25 +17,32 @@
    [app.common.spec :as us]
    [app.common.time :as ct]
    [app.common.transit :as tr]
+   [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.fdata :as fdata]
+   [app.http.middleware :as mw]
+   [app.jobs :as jobs]
    [app.main :as main]
    [app.media]
    [app.media :as-alias mtx]
+   [app.metrics :as metrics]
    [app.migrations]
    [app.msgbus :as-alias mbus]
    [app.rpc :as-alias rpc]
+   [app.rpc.climit :as-alias climit]
    [app.rpc.commands.auth :as cmd.auth]
    [app.rpc.commands.files :as files]
    [app.rpc.commands.files-create :as files.create]
-   [app.rpc.commands.files-update :as files.update]
    [app.rpc.commands.projects :as projects]
    [app.rpc.commands.teams :as teams]
    [app.rpc.helpers :as rph]
+   [app.storage.tmp :as tmp]
+   [app.tasks.file-gc :as fgc]
+   [app.tasks.objects-gc :as ogc]
    [app.util.blob :as blob]
    [app.util.services :as sv]
-   [app.worker :as wrk]
    [app.worker.runner]
    [clojure.java.io :as io]
    [clojure.spec.alpha :as s]
@@ -52,14 +59,94 @@
    [yetti.request :as yreq]
    [yetti.response :as yres])
   (:import
+   io.prometheus.client.Collector$MetricFamilySamples
+   io.prometheus.client.Collector$MetricFamilySamples$Sample
+   io.prometheus.client.CollectorRegistry
    java.io.PipedInputStream
    java.io.PipedOutputStream
+   java.nio.file.attribute.PosixFilePermissions
+   java.nio.file.Files
+   java.nio.file.LinkOption
    java.util.UUID
    org.postgresql.ds.PGSimpleDataSource))
 
 (def ^:dynamic *system* nil)
 (def ^:dynamic *pool* nil)
 
+(defn validate-test-tmp-dir
+  [value]
+  (let [path  (fs/path value)
+        root  (fs/real "/tmp/penpot")
+        links (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+    (when-not (and (.isAbsolute path)
+                   (= path (.normalize path))
+                   (not (Files/isSymbolicLink path))
+                   (Files/isDirectory path links)
+                   (= path (fs/real path))
+                   (= (.getParent (fs/real path)) root)
+                   (= (str (.getOwner (Files/getFileAttributeView path java.nio.file.attribute.PosixFileAttributeView links)))
+                      (System/getProperty "user.name"))
+                   (= (Files/getPosixFilePermissions path links)
+                      (PosixFilePermissions/fromString "rwx------")))
+      (throw (ex-info "Invalid isolated test temporary directory" {:path (str path)})))
+    path))
+
+(defn get-isolated-test-tmp-dir
+  []
+  (System/getenv "PENPOT_TEST_TMP_DIR"))
+
+(defn get-test-tmp-dir
+  []
+  (if-let [path (get-isolated-test-tmp-dir)]
+    (validate-test-tmp-dir path)
+    (fs/path "/tmp/penpot")))
+
+(defn clean-test-tmp-dir
+  [path]
+  (let [path (validate-test-tmp-dir path)]
+    (when-not (= path (some-> (get-isolated-test-tmp-dir) fs/path))
+      (throw (ex-info "Temporary directory does not belong to this test run" {:path (str path)})))
+    (with-open [entries (Files/newDirectoryStream path)]
+      (doseq [entry entries]
+        (fs/delete entry)))))
+
+(defn with-test-tmp-dir
+  [next]
+  (let [dir (get-test-tmp-dir)]
+    (fs/create-dir dir)
+    (with-redefs [tmp/default-tmp-dir (str dir)]
+      (next))))
+
+(defn get-counter-total
+  "Sum every series with this exact Prometheus sample name."
+  [sample-name]
+  (let [^CollectorRegistry registry (metrics/get-registry (::metrics/metrics *system*))]
+    (->> (.metricFamilySamples registry)
+         (enumeration-seq)
+         (mapcat (fn [^Collector$MetricFamilySamples family] (.-samples family)))
+         (keep (fn [^Collector$MetricFamilySamples$Sample sample]
+                 (when (= sample-name (.-name sample))
+                   (.-value sample))))
+         (reduce + 0.0))))
+
+(defmacro with-audit-config
+  "Rebind the flags and the values derived from them at boot. An optional
+  binding vector rebinds other vars in the same scope."
+  [flags & body]
+  (let [extra (if (and (seq body) (vector? (first body)))
+                (first body)
+                [])
+        body  (if (seq extra) (rest body) body)]
+    `(let [flags# ~flags]
+       (with-redefs [cf/flags flags#
+                     cf/audit-persist? (cf/persist-audit-events? flags#)
+                     cf/webhooks-enabled? (contains? flags# :webhooks)
+                     cf/telemetry-enabled? (contains? flags# :telemetry)
+                     cf/error-reporting-enabled? (contains? flags# :error-reporting)
+                     ~@extra]
+         ~@body))))
+
+;; Test environment variables override these fallback values.
 (def default
   {:database-uri "postgresql://postgres/penpot_test"
    :redis-uri "redis://valkey/1"
@@ -77,23 +164,48 @@
    :enable-quotes
    :enable-rpc-climit
    :enable-auto-file-snapshot
-   :disable-file-validation])
+   :disable-file-validation
+   :disable-admin-console])
 
 (defn init-config
   ([next]
    (init-config nil next))
   ([extra-flags next]
-   (let [flags (into default-flags extra-flags)]
-     (with-redefs [app.config/flags (flags/parse flags/default flags)
+   (let [flags (flags/parse flags/default (into default-flags extra-flags))
+         dir   (get-test-tmp-dir)]
+     (with-redefs [app.config/flags flags
+                   tmp/default-tmp-dir (str dir)
+                   app.config/audit-persist? (cf/persist-audit-events? flags)
+                   app.config/webhooks-enabled? (contains? flags :webhooks)
+                   app.config/telemetry-enabled? (contains? flags :telemetry)
+                   app.config/error-reporting-enabled? (contains? flags :error-reporting)
                    app.config/config config
                    app.loggers.audit/submit (constantly nil)
                    app.auth/derive-password identity
                    app.auth/verify-password (fn [a b] {:valid (= a b)})
                    app.common.features/get-enabled-features
-                   (fn [& _] app.common.features/supported-features)]
+                   ;; Package capabilities are supported but never enabled on teams or files.
+                   (fn [& _] (disj app.common.features/supported-features
+                                   app.common.features/binfile-compact-feature))]
        (cf/validate! :exit-on-error? false)
-       (fs/create-dir "/tmp/penpot")
+       (fs/create-dir dir)
        (next)))))
+
+(defn- remove-job-runners
+  "Drops every `[<profile> :app.worker/runner]` from the system.
+
+  The tests drive the runner loop by hand (`wdisp/run-batch` plus
+  `run-worker-loop` over a system they build themselves), so a live runner
+  of any queue races them: it takes the job the test just dispatched and
+  completes it behind the test's back. Matching the key by shape, instead
+  of listing the known queues by hand, keeps a new queue from silently
+  bringing that race back (which is what happened to the `binfile` runner
+  this key list was missing)."
+  [system]
+  (apply dissoc system
+         (filter #(and (vector? %)
+                       (= :app.worker/runner (second %)))
+                 (keys system))))
 
 (defn init-system
   [next]
@@ -103,6 +215,7 @@
                     :thumbnail-uri "test"
                     :path (-> "backend_tests/test_files/template.penpot" io/resource fs/path)}]
         system (-> (merge main/system-config main/worker-config)
+                   (assoc-in [:app.setup/props :app.setup/key] "test-secret-key")
                    (assoc-in [:app.redis/client :app.redis/uri] (:redis-uri config))
                    (assoc-in [::db/pool ::db/uri] (:database-uri config))
                    (assoc-in [::db/pool ::db/username] (:database-username config))
@@ -124,10 +237,13 @@
                            :app.notifications/handler
                            :app.loggers.mattermost/reporter
                            :app.loggers.database/reporter
+                           :app.loggers.metrics/reporter
                            :app.worker/cron
                            :app.worker/dispatcher
-                           [:app.main/default :app.worker/runner]
-                           [:app.main/webhook :app.worker/runner]))
+                           :app.loggers.audit.consumers.nexus/consumer
+                           :app.loggers.audit.consumers.admin-console/consumer
+                           :app.loggers.audit.consumers.telemetry/consumer)
+                   (remove-job-runners))
         _      (ig/load-namespaces system)
         system (-> (ig/expand system) (ig/init))]
     (try
@@ -155,12 +271,36 @@
                                (db/exec! conn [(str "delete from " table ";")])))))
     (next)))
 
+(defn history-before-payload-fk
+  "Exercise a historical migration or the paused collector with the schema
+  it ran against. Restore the current constraint before the next test."
+  [next]
+  (let [sql     "ALTER TABLE file_change %s CONSTRAINT file_change_payload_fkey%s"
+        {:keys [definition]}
+        (db/exec-one! *pool* ["SELECT pg_get_constraintdef(oid) AS definition
+                               FROM pg_constraint
+                              WHERE conrelid = 'file_change'::regclass
+                                AND conname = 'file_change_payload_fkey'"])]
+    (db/exec-one! *pool* [(format sql "DROP" "")])
+    (try
+      (next)
+      (finally
+        (database-reset #(db/exec-one! *pool* [(format sql "ADD" (str " " definition))]))))))
+
+(defmacro deftest-before-payload-fk
+  [name & body]
+  `(t/deftest ~name
+     (history-before-payload-fk (fn [] ~@body))))
+
 (defn clean-storage
   [next]
-  (let [path (fs/path "/tmp/penpot")]
-    (when (fs/exists? path)
-      (fs/delete (fs/path "/tmp/penpot")))
-    (fs/create-dir "/tmp/penpot")
+  (let [path (get-test-tmp-dir)]
+    (if (get-isolated-test-tmp-dir)
+      (clean-test-tmp-dir path)
+      (do
+        (when (fs/exists? path)
+          (fs/delete path))
+        (fs/create-dir path)))
     (next)))
 
 (defn serial
@@ -228,11 +368,37 @@
                                                      :features features}
                                                     params)))))))
 
+(defn create-job*
+  "A job row in the state a worker finds it: running, in the `binfile` queue,
+  owned by `profile-id` and holding `resource-id` when it consumes one.
+  `job-name` is the kind of the job (a keyword like the `::jobs/name` a caller
+  would pass, or the text the row holds) and it is what resolves the job-def
+  of the row when its result is read or checked."
+  [job-name {:keys [profile-id resource-id]}]
+  (let [id (uuid/next)]
+    (db/insert! *pool* :job {:id           id
+                             :name         (name job-name)
+                             :tenant       (cf/get :tenant)
+                             :queue        "binfile"
+                             :params       (db/json {})
+                             :priority     100
+                             :max-retries  0
+                             :retry-num    0
+                             :status       "running"
+                             :profile-id   profile-id
+                             :resource-id  resource-id
+                             :scheduled-at (ct/now)
+                             :created-at   (ct/now)
+                             :modified-at  (ct/now)})
+    id))
+
 (defn mark-file-deleted*
   ([params]
    (mark-file-deleted* *system* params))
-  ([conn {:keys [id] :as params}]
-   (#'files/mark-file-deleted conn {} id)))
+  ([system {:keys [id] :as params}]
+   (db/tx-run! system
+               (fn [cfg]
+                 (#'files/mark-file-deleted cfg {} id)))))
 
 (defn create-team*
   ([i params] (create-team* *system* i params))
@@ -293,15 +459,14 @@
      (#'teams/create-team-role {::db/conn conn}
                                {:team-id team-id
                                 :profile-id profile-id
-                                :role role}))))
+                                :role role}
+                               profile-id))))
 
 (defn create-project-role*
   ([params] (create-project-role* *system* params))
   ([system {:keys [project-id profile-id role] :or {role :owner}}]
    (dm/with-open [conn (db/open system)]
-     (#'teams/create-project-role conn {:project-id project-id
-                                        :profile-id profile-id
-                                        :role role}))))
+     (#'teams/create-project-role conn profile-id project-id role))))
 
 (defn create-file-role*
   ([params] (create-file-role* *system* params))
@@ -311,38 +476,48 @@
                                            :profile-id profile-id
                                            :role role}))))
 
-(defn update-file*
-  ([params] (update-file* *system* params))
-  ([system {:keys [file-id changes session-id profile-id revn]
-            :or {session-id (uuid/next) revn 0}}]
-   (-> system
-       (assoc ::files.update/timestamp (ct/now))
-       (db/tx-run! (fn [{:keys [::db/conn] :as system}]
-                     (let [file (files.update/get-file conn file-id)]
-                       (#'files.update/update-file* system
-                                                    {:id file-id
-                                                     :revn revn
-                                                     :vern 0
-                                                     :file file
-                                                     :features (:features file)
-                                                     :changes changes
-                                                     :session-id session-id
-                                                     :profile-id profile-id})))))))
+(defn add-rect-change
+  "A change that adds a 10x10 rect `id` to the root of `page-id`."
+  [page-id id]
+  {:type :add-obj
+   :page-id page-id
+   :id id
+   :parent-id uuid/zero
+   :frame-id uuid/zero
+   :obj (cts/setup-shape {:id id
+                          :type :rect
+                          :name "rect"
+                          :x 0 :y 0 :width 10 :height 10
+                          :parent-id uuid/zero
+                          :frame-id uuid/zero})})
+
+(defn editor-commit
+  "Builds an `update-file-v2` request entry."
+  ([changes] (editor-commit changes 0))
+  ([changes base-revn]
+   {:commit-id (uuid/next)
+    :base-revn base-revn
+    :undo-group nil
+    :tags []
+    :changes (vec changes)}))
 
 (declare command!)
 
-(defn update-file! [& {:keys [profile-id file-id changes revn] :or {revn 0}}]
-  (let [features (cfeat/get-enabled-features cf/flags)
-        params   {::type :update-file
-                  ::rpc/profile-id profile-id
-                  :id file-id
-                  :session-id (uuid/random)
-                  :revn revn
-                  :vern 0
-                  :features features
-                  :changes changes}
-        out      (command! params)]
+(defn update-file!
+  "Saves one editor commit through `update-file-v2` and asserts it was written."
+  [& {:keys [profile-id file-id changes revn features]
+      :or {revn 0 features cfeat/supported-features}}]
+  (let [out (command! {::type :update-file-v2
+                       ::rpc/profile-id profile-id
+                       :id file-id
+                       :session-id (uuid/random)
+                       :revn revn
+                       :vern 0
+                       :features features
+                       :commits [(editor-commit changes revn)]})]
     (t/is (nil? (:error out)))
+    (t/is (nil? (get-in out [:result :rejected])))
+    (t/is (seq (get-in out [:result :written])))
     (:result out)))
 
 
@@ -441,65 +616,234 @@
                     remote-addr server-name server-port
                     scheme protocol path query ssl-client-cert)))
 
-(defn- prepare-rpc-params
-  [data]
+(defn- build-rpc-params
+  "Builds the params map for a command from `data` and the final request."
+  [data request]
   (let [params  (reduce-kv (fn [params k v]
                              (if (qualified-keyword? k)
                                (assoc params k v)
                                params))
                            {}
                            (dissoc data ::type))
-        request (-> (make-dummy-request)
-                    (assoc :params (d/without-qualified data)))]
-
+        request (update request :params merge (d/without-qualified data))]
     (-> params
         (assoc :app.rpc/request-at (ct/now))
+        ;; Mirror of the production flag in `app.rpc/make-rpc-handler`:
+        ;; upload maps are only trusted over multipart.
+        (assoc ::rpc/is-multipart
+               (str/starts-with?
+                (str (yreq/get-header request "content-type"))
+                "multipart/"))
         (with-meta {:app.http/request request}))))
+
+(defn- get-supplied-request
+  [data]
+  (let [request (-> data meta :app.http/request)]
+    ;; Non-map IRequest stubs cannot carry the body params.
+    (when (map? request)
+      request)))
+
+(defn- prepare-rpc-params
+  [data]
+  (build-rpc-params data (or (get-supplied-request data) (make-dummy-request))))
+
+(defn- resolve-method
+  "Resolve a registered method fn from a method registry, raising the
+  standard `rpc-method-not-found` error when missing."
+  [registry type label]
+  (let [[mdata method-fn] (get-in *system* [registry type])]
+    (when-not method-fn
+      (ex/raise :type :assertion
+                :code :rpc-method-not-found
+                :hint (str label " '" (name type) "' not found")))
+    [mdata method-fn]))
 
 (defn command!
   [{:keys [::type] :as data}]
-  (let [[mdata method-fn] (get-in *system* [:app.rpc/methods type])]
-    (when-not method-fn
-      (ex/raise :type :assertion
-                :code :rpc-method-not-found
-                :hint (str/ffmt "rpc method '%' not found" (name type))))
+  (let [[_ method-fn] (resolve-method :app.rpc/methods type "rpc method")
+        params        (prepare-rpc-params data)]
+    (try-on! (method-fn params))))
 
-    (let [params (prepare-rpc-params data)]
-      (try-on! (method-fn params)))))
+(defn command-raw!
+  "Like `command!`, but returns the raw result without unwrapping it, so a test
+  can read the result metadata (for example the audit props a command sets on a
+  nil result). The HTTP layer unwraps it the same way in production."
+  [{:keys [::type] :as data}]
+  (let [[_ method-fn] (resolve-method :app.rpc/methods type "rpc method")
+        params        (prepare-rpc-params data)]
+    (method-fn params)))
 
 (defn management-command!
+  "Invokes a management RPC method.
+
+  Resolves the shared-key id from an explicit `::rpc/auth-key-id`, from
+  `:app.http/auth-key-id` on the data or on the supplied request, and falls
+  back to the first id the method declares. The fallback lets the existing
+  tests exercise the allowed path without repeating the key; a test that
+  checks a rejection declares the key explicitly, including `nil`."
   [{:keys [::type] :as data}]
-  (let [[_ method-fn] (get-in *system* [:app.rpc/management-methods type])]
-    (when-not method-fn
-      (ex/raise :type :assertion
-                :code :rpc-method-not-found
-                :hint (str/ffmt "management rpc method '%' not found" (name type))))
-    (let [params (prepare-rpc-params data)]
+  (let [[mdata method-fn] (resolve-method :app.rpc/management-methods type "management rpc method")]
+    (let [request (-> data meta :app.http/request)
+          key-id  (cond
+                    (contains? data ::rpc/auth-key-id)
+                    (::rpc/auth-key-id data)
+
+                    (contains? data :app.http/auth-key-id)
+                    (:app.http/auth-key-id data)
+
+                    (and (map? request)
+                         (contains? request :app.http/auth-key-id))
+                    (:app.http/auth-key-id request)
+
+                    :else
+                    (first (::rpc/allowed-shared-keys mdata)))
+          data    (if (or (contains? data ::rpc/auth-key-id)
+                          (nil? key-id))
+                    data
+                    (assoc data ::rpc/auth-key-id key-id))
+          params  (prepare-rpc-params data)]
       (try-on! (method-fn params)))))
 
+(defn command-through-middleware
+  "Runs an RPC method wrapped in the HTTP trusted-origin middleware, so
+  the request origin can override the config :public-uri.
+
+  Accepts the same data map as `command!`. Its request metadata and the
+  optional `:headers` and `:request-attrs` are merged into the dummy
+  request before middleware runs. Explicit options take precedence."
+  ([data]
+   (command-through-middleware data {}))
+  ([{:keys [::type] :as data} {:keys [headers request-attrs]}]
+   (let [[_ method-fn] (resolve-method :app.rpc/methods type "rpc method")
+         supplied      (get-supplied-request data)
+         request       (-> (make-dummy-request)
+                           (merge supplied request-attrs)
+                           (assoc :headers (merge {} (:headers supplied) headers (:headers request-attrs))))
+         handler       (fn [request]
+                         (try-on! (method-fn (build-rpc-params data request))))]
+     ((mw/wrap-trusted-origin handler) request))))
+
+(def multipart-headers
+  {"content-type" "multipart/form-data; boundary=test"})
+
+(defn with-multipart
+  "Attach a multipart content-type to RPC test params, declaring that the
+  upload maps they carry arrived over multipart (as the production
+  multipart parser would deliver them). Preserves any request metadata
+  already present on the data."
+  [data]
+  (let [request (-> data meta :app.http/request)]
+    (vary-meta data assoc :app.http/request
+               (assoc (if (map? request) request {})
+                      :headers (merge multipart-headers
+                                      (when (map? request)
+                                        (:headers request)))))))
+
+(defn multipart-command!
+  "Like `command!` but declares the request as multipart, for calls that
+  carry upload maps (`:file`, `:content`, `:media`)."
+  [data]
+  (command! (with-multipart data)))
+
+(defn multipart-management-command!
+  "Like `management-command!` but declares the request as multipart."
+  [data]
+  (management-command! (with-multipart data)))
+
 (defn run-task!
+  "Execute a job handler directly (in-process, no row): the handler gets a
+  nil context, because there is no job to describe."
   ([name]
    (run-task! name {}))
   ([name params]
-   (wrk/invoke! (-> *system*
-                    (assoc ::wrk/task name)
-                    (assoc ::wrk/params params)))))
+   (jobs/invoke (-> *system*
+                    (assoc ::jobs/name name)
+                    (assoc ::jobs/params params)))))
 
-(def sql:pending-tasks
-  "select t.* from task as t
-    where t.status = 'new'
-    order by t.priority desc, t.scheduled_at")
+(defn run-legacy-file-gc
+  "Exercise the cleanup implementation without invoking the paused worker job."
+  [params]
+  (fgc/execute-file-gc *system* params))
 
-(defn run-pending-tasks!
+(defn run-legacy-objects-gc
+  "Exercise the physical purge implementation without invoking the paused job."
+  [params]
+  (ogc/execute-objects-gc (assoc *system* ::ogc/chunk-size 100) params))
+
+(def sql:pending-jobs
+  "select * from job
+    where status = 'new'
+    order by priority desc, scheduled_at")
+
+(defn run-pending-jobs
+  "Execute the pending (status='new') `job` rows in-process (simulating
+  the dispatcher + runner for the tests). Each row gets its context and its
+  job-id, so heartbeats and progress reach it exactly like in the runner.
+  Does not touch the row status; only the handler side effects matter."
   []
-  (db/tx-run! *system* (fn [{:keys [::db/conn] :as cfg}]
-                         (let [tasks (->> (db/exec! conn [sql:pending-tasks])
-                                          (map #'app.worker.runner/decode-task-row))]
-                           (doseq [task tasks]
-                             (let [cfg (-> cfg
-                                           (assoc :app.worker.runner/queue (:queue task))
-                                           (assoc :app.worker.runner/id 0))]
-                               (#'app.worker.runner/run-task cfg task)))))))
+  (db/tx-run! *system*
+              (fn [{:keys [::db/conn]}]
+                (let [jobs-rows (db/exec! conn [sql:pending-jobs])]
+                  (doseq [row jobs-rows]
+                    (jobs/invoke (-> *system*
+                                     ;; the row stores a string; invoke
+                                     ;; takes the canonical keyword
+                                     (assoc ::jobs/name (keyword (:name row)))
+                                     (assoc ::jobs/params (:params row))
+                                     (assoc ::jobs/context (jobs/make-context row))
+                                     (assoc ::jobs/job-id (:id row)))))))))
+
+(defn wait-for
+  "Poll `pred` until it holds, up to `timeout` ms (5 s by default). Answers
+  true when it held, false on timeout."
+  ([pred] (wait-for pred 5000))
+  ([pred timeout]
+   (let [deadline (+ (System/currentTimeMillis) timeout)]
+     (loop []
+       (cond
+         (pred) true
+         (< (System/currentTimeMillis) deadline) (do (Thread/sleep 10) (recur))
+         :else false)))))
+
+(defn metrics-stub
+  "A metrics instance with no collectors, where every `run!` is a no-op."
+  []
+  (reify metrics/IMetrics
+    (get-handler [_] nil)
+    (get-collector [_ _] nil)
+    (get-registry [_] nil)))
+
+(defn init-climit
+  "Build a concurrency limiter component from an inline config map. The
+  optional second argument is the metrics instance to publish to (a
+  `metrics-stub` by default, where every `run!` is a no-op).
+
+  The root limiters are added with permits that no test reaches: every
+  request goes through them, and a test that does not list them would log a
+  warning per request."
+  ([config]
+   (init-climit config (metrics-stub)))
+  ([config metrics]
+   (let [file (doto (java.io.File/createTempFile "climit" ".edn")
+                (.deleteOnExit))]
+     (spit file (pr-str (merge {:root/global {:permits 1000 :timeout 3000}
+                                :root/by-profile {:permits 1000 :timeout 3000}}
+                               config)))
+     (ig/init-key ::rpc/climit
+                  {::climit/enabled true
+                   ::climit/config (.getAbsolutePath file)
+                   ::metrics/metrics metrics}))))
+
+(defmacro with-climit
+  "Build a concurrency limiter from an inline config map, run the body and
+  halt it, so the republisher thread it starts never outlives the test. An
+  optional third binding element is the metrics instance to publish to."
+  [[sym config & [metrics]] & body]
+  `(let [~sym (init-climit ~config ~@(when metrics [metrics]))]
+     (try
+       ~@body
+       (finally
+         (ig/halt-key! ::rpc/climit ~sym)))))
 
 ;; --- UTILS
 
@@ -575,10 +919,25 @@
 (defn tempfile
   [source]
   (let [rsc (io/resource source)
-        tmp (fs/create-tempfile :dir "/tmp/penpot" :prefix "test-")]
+        tmp (fs/create-tempfile :dir (get-test-tmp-dir) :prefix "test-")]
     (io/copy (io/file rsc)
              (io/file tmp))
     tmp))
+
+(defmacro with-temp-file
+  "Evaluate `body` with `sym` bound to the path of a temporary file that
+   holds `content`. The file is created under /tmp/penpot, one of the two
+   places the upload validation accepts (/tmp/undertow is the other one),
+   and it is deleted when the body ends, also when it throws."
+  [[sym content] & body]
+  `(let [path# (fs/create-tempfile :dir (get-test-tmp-dir) :prefix "penpot-test-")]
+     (try
+       (spit (str path#) ~content :encoding "UTF-8")
+       (let [~sym path#]
+         ~@body)
+       (finally
+         (when (fs/exists? path#)
+           (fs/delete path#))))))
 
 (defn pause
   []
@@ -607,9 +966,107 @@
   [& params]
   (apply db/insert! *pool* params))
 
+(defn revision-payload
+  "Build a canonical revision payload for a fixture with an unknown base."
+  [redo-changes]
+  {:commits [{:id           (uuid/next)
+              :base-revn    nil
+              :undo-group   nil
+              :tags         []
+              :redo-changes redo-changes}]})
+
+(defn insert-history
+  "Insert paired history fixtures. Pass a payload to override the default
+  snapshot or revision payload."
+  ([row]
+   (insert-history row (if (= 1 (:kind row))
+                         {:type "snapshot" :data (or (:data row) (blob/encode {:pages []}))}
+                         {:type "revision"
+                          :data (blob/encode (revision-payload (or (some-> (:changes row) blob/decode) [])))})))
+  ([row payload]
+   (let [id  (or (:id row) (uuid/next))
+         key {:file-id (:file-id row) :id id}]
+     (db/tx-run! *pool*
+                 (fn [{:keys [::db/conn]}]
+                   (let [history (db/insert! conn :file-change (merge row key))]
+                     (db/insert! conn :file-data (merge {:backend "db" :deleted-at (:deleted-at row)}
+                                                        payload key))
+                     history))))))
+
+(defn mark-revision-for-catch-up
+  "Give a specific revision fixture the proof consumed by get-file-changes."
+  [file-id id vern]
+  (db-exec! ["UPDATE file_data
+                 SET metadata = jsonb_set(coalesce(metadata, '{}'::jsonb),
+                                          '{catch-up-vern}', to_jsonb(?::integer))
+               WHERE file_id = ? AND id = ? AND type = 'revision'"
+             vern file-id id]))
+
 (defn db-delete!
   [& params]
   (apply db/delete! *pool* params))
+
+(defn db-force-delete
+  "Deletes rows whose table is guarded by `raise_deletion_protection`,
+  inside a transaction that disables the guard. Test-only escape hatch:
+  production delete paths disable protection in their own transaction
+  (see `app.jobs.gc`)."
+  [& params]
+  (db/tx-run! *pool*
+              (fn [{:keys [::db/conn]}]
+                (db/exec-one! conn ["SET LOCAL rules.deletion_protection TO off"])
+                (apply db/delete! conn params))))
+
+(defn delete-snapshot-base-revisions
+  "Unpin a test file's snapshots without dropping the base source FK or ordinary revisions."
+  [cfg file-id]
+  (db/exec! cfg ["WITH revisions AS (
+                    DELETE FROM file_change AS r USING file_change AS s
+                      WHERE r.file_id = ? AND s.file_id = r.file_id
+                        AND s.id = r.base_source_change_id AND s.kind = 1
+                  RETURNING r.file_id, r.id
+                  )
+                  DELETE FROM file_data AS d USING revisions AS r
+                   WHERE d.file_id = r.file_id AND d.id = r.id"
+                 file-id]))
+
+(defn delete-file-snapshots
+  "Remove a test file's snapshots and their dependent base revisions."
+  [file-id]
+  (db/tx-run! *pool*
+              (fn [{:keys [::db/conn] :as cfg}]
+                (delete-snapshot-base-revisions cfg file-id)
+                (db/delete! conn :file-change {:file-id file-id :kind 1})
+                (db/delete! conn :file-data {:file-id file-id :type "snapshot"}))))
+
+(defn delete-initial-file-base
+  "Remove only R0 and S0 from a fixture for legacy collection, without changing the head."
+  [file-id]
+  (db/tx-run! *pool*
+              (fn [{:keys [::db/conn]}]
+                (when-let [{:keys [id base-source-change-id]}
+                           (db/exec-one! conn ["DELETE FROM file_change AS r USING file_change AS s
+                                                  WHERE r.file_id = ? AND r.branch_id = ?
+                                                    AND r.kind = 2 AND r.revn = 0
+                                                    AND s.file_id = r.file_id AND s.id = r.base_source_change_id AND s.kind = 1
+                                              RETURNING r.id, r.base_source_change_id"
+                                               file-id uuid/zero])]
+                  (db/delete! conn :file-change {:file-id file-id :id base-source-change-id})
+                  (db/exec! conn ["DELETE FROM file_data WHERE file_id = ? AND id IN (?, ?)"
+                                  file-id id base-source-change-id])))))
+
+(defn store-file-data-in-storage
+  "Give a test a specific storage-backed payload without running the offload job."
+  [file-id id]
+  (db/tx-run! *system*
+              (fn [cfg]
+                (db/get* cfg :file {:id file-id} {::db/for-update true})
+                (let [row      (db/get* cfg :file-data {:file-id file-id :id id})
+                      metadata (fdata/decode-metadata (:metadata row))]
+                  (fdata/upsert! cfg (cond-> (-> (dissoc row :metadata)
+                                                 (assoc :backend "storage"
+                                                        :storage-object-id (:storage-object-id row)))
+                                       (some? metadata) (assoc :metadata metadata)))))))
 
 (defn db-query
   [& params]
@@ -618,6 +1075,19 @@
 (defn db-get
   [& params]
   (apply db/get* *pool* params))
+
+(defn read-recording-sql
+  "Run `f` and return [result sqls], where `sqls` are the SQL statements of
+  every `db/get-with-sql` call. Those are exactly the file reads of
+  `binfile.common/get-file`: the fragment loads go through `db/get*`."
+  [f]
+  (let [sqls (atom [])]
+    (with-redefs [db/get-with-sql
+                  (let [orig db/get-with-sql]
+                    (fn [ds sql & opts]
+                      (swap! sqls conj (first sql))
+                      (apply orig ds sql opts)))]
+      [(f) @sqls])))
 
 (defn sleep
   [ms-or-duration]

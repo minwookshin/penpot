@@ -27,6 +27,7 @@
    [app.main.ui.workspace.components-debugger :refer [components-debugger*]]
    [app.main.ui.workspace.context-menu :refer [context-menu*]]
    [app.main.ui.workspace.coordinates :as coordinates]
+   [app.main.ui.workspace.file-restored-modal]
    [app.main.ui.workspace.libraries]
    [app.main.ui.workspace.nudge]
    [app.main.ui.workspace.palette :refer [palette*]]
@@ -39,9 +40,11 @@
    [app.main.ui.workspace.tokens.import.modal]
    [app.main.ui.workspace.tokens.management.forms.modals]
    [app.main.ui.workspace.tokens.management.forms.rename-node-modal]
+   [app.main.ui.workspace.tokens.progress :refer [token-progress*]]
    [app.main.ui.workspace.tokens.remapping-modal]
    [app.main.ui.workspace.tokens.settings]
    [app.main.ui.workspace.tokens.themes.create-modal]
+   [app.main.ui.workspace.version-controls :refer [version-controls*]]
    [app.main.ui.workspace.viewport :refer [viewport*]]
    [app.main.ui.workspace.webgl-unavailable-modal]
    [app.util.debug :as dbg]
@@ -53,7 +56,7 @@
 
 (mf/defc workspace-content*
   {::mf/private true}
-  [{:keys [file layout page wglobal]}]
+  [{:keys [file layout page wglobal scroll-store]}]
 
   (let [palete-size (mf/use-state nil)
         selected    (mf/deref refs/selected-shapes)
@@ -122,6 +125,7 @@
                      :file-id (get file :id)
                      :page-id page-id
                      :file file
+                     :scroll-store scroll-store
                      :selected selected
                      :section options-mode
                      :drawing-tool (get drawing :tool)}])]))
@@ -144,16 +148,13 @@
 (defn- make-file-ref
   [file-id]
   (l/derived (fn [state]
-               ;; NOTE: for ensure ordering of execution, we need to
-               ;; wait the file initialization completly success until
-               ;; mark this file availablea and unlock the rendering
-               ;; of the following components
                (when (= (get state :current-file-id) file-id)
-                 (let [files (get state :files)
-                       file  (get files file-id)]
+                 (let [files  (get state :files)
+                       file   (get files file-id)
+                       ready? (= (:workspace-ready state) file-id)]
                    (-> file
                        (dissoc :data)
-                       (assoc ::has-data (contains? file :data))))))
+                       (assoc ::has-data (and ready? (contains? file :data)))))))
              st/state
              =))
 
@@ -172,9 +173,14 @@
 (mf/defc workspace-inner*
   {::mf/private true}
   [{:keys [page-id file-id file layout wglobal]}]
-  (let [page-ref (mf/with-memo [file-id page-id]
-                   (make-page-ref file-id page-id))
-        page     (mf/deref page-ref)]
+  (let [page-ref      (mf/with-memo [file-id page-id]
+                        (make-page-ref file-id page-id))
+        page          (mf/deref page-ref)
+
+        ;; NOTE: lives here because the sidebar unmounts on every page
+        ;; switch (the loader replaces `workspace-content*` until the
+        ;; new page is ready), so the scroll positions must outlive it
+        scroll-store* (mf/use-var {})]
 
     (mf/with-effect []
       (let [focus-out #(st/emit! (dw/workspace-focus-lost))
@@ -190,7 +196,8 @@
       [:> workspace-content* {:file file
                               :page page
                               :wglobal wglobal
-                              :layout layout}]
+                              :layout layout
+                              :scroll-store scroll-store*}]
       [:> workspace-loader*])))
 
 (mf/defc workspace*
@@ -214,7 +221,7 @@
         permissions      (:permissions team)
 
         read-only?       (mf/deref refs/workspace-read-only?)
-        read-only?       (or read-only? (not (:can-edit permissions)))
+        read-only?       (or read-only? (some? (:preview-id wglobal)) (not (:can-edit permissions)))
 
         design-tokens?   (features/use-feature "design-tokens/v1")
 
@@ -272,6 +279,8 @@
                             :touch-action "none"
                             :position "relative"}}
           [:> context-menu*]
+          [:> token-progress*]
+          [:> version-controls* {:file-id file-id}]
           (when (and file-loaded? page-id)
             [:> workspace-inner*
              {:page-id page-id

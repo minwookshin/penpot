@@ -1,33 +1,7 @@
-# render-wasm Architecture and Workflow
+# render-wasm
 
-`render-wasm/`: Rust crate compiled to WebAssembly via Emscripten/Skia; frontend loads generated JS/WASM renderer. FFI/memory/tile behavior: `mem:render-wasm/ffi-rendering-subtleties`.
-
-## Stable Architecture
-
-- Exported functions live around `src/main.rs` / `src/wapi.rs` and are called from ClojureScript bridge namespaces under `frontend/src/app/render_wasm*`.
-- Updates are two-phase: ClojureScript calls exported setters to push shape data, then `render_frame()` performs Skia drawing.
-- Rendering is tile-based and shape data is stored separately from hierarchy.
-
-## Source Areas
-
-- `src/state*`: renderer state structures.
-- `src/render/` and `src/render.rs`: tile/surface render pipeline.
-- `src/shapes/` and `src/shapes.rs`: shape data and Skia drawing.
-- `src/wasm/`, `src/wasm.rs`, `src/mem.rs`: JS/WASM memory and interop helpers.
-- `src/math/` and `src/view.rs`: geometry and viewport helpers.
-
-## Build Environment
-
-`./build` sources `_build_env`, which sets the Emscripten paths and `EMCC_CFLAGS`. The WASM heap starts at 256 MB and uses geometric growth.
-
-## Commands
-
-From `render-wasm/`:
-- Build/copy frontend artifacts: `./build`.
-- Watch rebuild: `./watch`.
-- Rust tests: `./test` or `cargo test <name>`.
-- Cross-cutting testing principles and anti-patterns: `mem:testing`.
-- Lint: `./lint`.
-- Format check: `cargo fmt --check`.
-
-Do not change exported WASM function signatures without updating the corresponding frontend bridge and verifying the frontend renderer path.
+- `render-wasm/` compiles the Rust/Skia renderer to WebAssembly. Setters called from the CLJS bridge update shape state; `render_frame` draws it. Change exported signatures together with the frontend bridge.
+- State, error codes and byte-buffer ownership: `mem:render-wasm/ffi`. Shape loading, tile invalidation and rendering: `mem:render-wasm/rendering`.
+- Build commands, artifact locations and lock behavior: `render-wasm/README.md`. Generated JS/WASM and each target's `shared.js` are gitignored; rebuild, never edit or commit them. The targets are `frontend` and `exporter`, named after the consumer modules.
+- Build and cleanup scripts share a checkout lock, but manual Cargo commands do not. Checkouts that intentionally share a `CARGO_TARGET_DIR` must use the same `RENDER_WASM_LOCK_FILE`. Never run root `cargo clean` on the shared `target/`; use target-specific cleanup.
+- For lint, native tests and formatting see `mem:scripts/ci`; native coverage excludes wasm-only `cfg` code. Cross-cutting test design: `mem:testing`.

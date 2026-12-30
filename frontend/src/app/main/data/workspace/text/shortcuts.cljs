@@ -17,6 +17,7 @@
    [app.main.fonts :as fonts]
    [app.main.refs :as refs]
    [app.main.store :as st]
+   [app.util.i18n :refer [tr]]
    [cuerdas.core :as str]
    [okulary.core :as l]))
 
@@ -115,24 +116,11 @@
 
 (defn calculate-text-values
   [shape]
-  (let [state-map    (cond
-                       (features/active-feature? @st/state "text-editor-wasm/v1")
-                       (deref refs/workspace-wasm-editor-styles)
-
-                       (features/active-feature? @st/state "text-editor/v2")
-                       (deref refs/workspace-v2-editor-state)
-
-                       :else
-                       (deref refs/workspace-editor-state))
-
-        editor-styles (when (features/active-feature? @st/state "text-editor-wasm/v1")
-                        (get state-map (:id shape)))
-
-        editor-state  (when-not (features/active-feature? @st/state "text-editor/v2")
-                        (get state-map (:id shape)))
-
-        editor-instance (when (features/active-feature? @st/state "text-editor/v2")
-                          (deref refs/workspace-editor))]
+  (let [wasm?         (features/active-feature? @st/state "text-editor-wasm/v1")
+        editor-styles (when wasm?
+                        (get (deref refs/workspace-wasm-editor-styles) (:id shape)))
+        editor-state  (when-not wasm?
+                        (get (deref refs/workspace-editor-state) (:id shape)))]
     (d/merge
      (dwt/current-root-values
       {:shape shape
@@ -140,13 +128,11 @@
      (dwt/current-paragraph-values
       {:editor-styles editor-styles
        :editor-state editor-state
-       :editor-instance editor-instance
        :shape shape
        :attrs txt/paragraph-attrs})
      (dwt/current-text-values
       {:editor-styles editor-styles
        :editor-state editor-state
-       :editor-instance editor-instance
        :shape shape
        :attrs txt/text-node-attrs}))))
 
@@ -238,36 +224,42 @@
 
 (def shortcuts
   {:underline     {:tooltip (ds/meta "U")
+                   :label (fn [] (tr "shortcuts.underline"))
                    :command (ds/c-mod "u")
                    :subsections [:text-editor]
                    :section [:workspace]
                    :fn #(update-attrs-when-no-readonly {:text-decoration "toggle-underline"})}
 
-   :line-through  {:tooltip (ds/alt (ds/meta-shift "5"))
+   :line-through  {:tooltip (ds/alt (ds/shift "5"))
+                   :label (fn [] (tr "shortcuts.line-through"))
                    :command "alt+shift+5"
                    :subsections [:text-editor]
                    :section [:workspace]
                    :fn #(update-attrs-when-no-readonly {:text-decoration "toggle-line-through"})}
 
    :font-size-inc {:tooltip (ds/meta-shift ">")
+                   :label (fn [] (tr "shortcuts.font-size-inc"))
                    :command (ds/c-mod "shift+.")
                    :subsections [:text-editor]
                    :section [:workspace]
                    :fn #(update-attrs-when-no-readonly {:font-size-inc true})}
 
    :font-size-dec {:tooltip (ds/meta-shift "<")
+                   :label (fn [] (tr "shortcuts.font-size-dec"))
                    :command (ds/c-mod "shift+,")
                    :subsections [:text-editor]
                    :section [:workspace]
                    :fn #(update-attrs-when-no-readonly {:font-size-dec true})}
 
    :bold     {:tooltip (ds/meta "b")
+              :label (fn [] (tr "shortcuts.bold"))
               :command (ds/c-mod "b")
               :subsections [:text-editor]
               :section [:workspace]
               :fn #(update-attrs-when-no-readonly {:font-variant-id "toggle-bold"})}
 
    :italic     {:tooltip (ds/meta "i")
+                :label (fn [] (tr "shortcuts.italic"))
                 :command (ds/c-mod "i")
                 :subsections [:text-editor]
                 :section [:workspace]

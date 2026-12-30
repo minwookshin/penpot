@@ -11,8 +11,11 @@
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes.flex-layout.bounds :as fb]
+   [app.common.geom.shapes.flex-layout.layout-data :as fld]
    [app.common.geom.shapes.grid-layout.bounds :as gb]
+   [app.common.geom.shapes.grid-layout.layout-data :as gld]
    [app.common.geom.shapes.min-size-layout :as msl]
+   [app.common.math :as mth]
    [app.common.types.shape :as cts]
    [app.common.types.shape.layout :as ctl]
    [app.common.uuid :as uuid]
@@ -88,6 +91,27 @@
     (if (seq exclude-ids)
       (apply dissoc full exclude-ids)
       full)))
+
+(t/deftest layout-calculation-without-optional-padding
+  (doseq [layout-type [:flex :grid]
+          padding-type [nil :simple :multiple]]
+    (let [parent-id (uuid/next)
+          child-id  (uuid/next)
+          child     (make-rect child-id 10 10 50 50)
+          parent    (cond-> (dissoc (case layout-type
+                                      :flex (make-flex-frame parent-id [child-id])
+                                      :grid (make-grid-frame parent-id [child-id]))
+                                    :layout-padding :layout-padding-type)
+                      padding-type (assoc :layout-padding-type padding-type))
+          objects   (make-objects [parent child])
+          bounds    (bounds-map-from-objects objects)
+          calculate (case layout-type :flex fld/calc-layout-data :grid gld/calc-layout-data)
+          explicit  (assoc parent :layout-padding {:p1 0 :p2 0 :p3 0 :p4 0})]
+      (t/is (cts/valid-shape? parent))
+      (t/is (= (calculate explicit (:points parent) [[(:points child) child]] bounds
+                          (assoc objects parent-id explicit))
+               (calculate parent (:points parent) [[(:points child) child]] bounds objects))
+            (str "Absent padding must keep " layout-type " layout geometry")))))
 
 ;; ---- Tests for flex layout bounds with nil bounds ----
 
@@ -211,3 +235,35 @@
           child-bounds (grc/rect->points (grc/make-rect 0 0 100 100))]
 
       (t/is (number? (msl/child-min-height child child-bounds bounds objects))))))
+
+(t/deftest child-min-height-flat-fill-height-grid
+  (t/testing "a fill-height grid whose points have no height takes the height of its rows"
+    (let [top-id       (uuid/next)
+          bottom-id    (uuid/next)
+          child-id     (uuid/next)
+          top-cell     (uuid/next)
+          bot-cell     (uuid/next)
+          top          (make-rect top-id 0 0 30 30)
+          bottom       (make-rect bottom-id 0 30 30 30)
+          ;; The geometry a transform leaves when it collapses a board to
+          ;; no height: flat points, selrect with the minimum height.
+          child        (-> (make-grid-frame child-id [top-id bottom-id] :w 100 :h 100)
+                           (assoc :layout-item-v-sizing :fill
+                                  :layout-grid-rows [{:type :flex :value 1}
+                                                     {:type :flex :value 1}]
+                                  :layout-grid-cells
+                                  {top-cell {:id top-cell :row 1 :row-span 1
+                                             :column 1 :column-span 1
+                                             :shapes [top-id]}
+                                   bot-cell {:id bot-cell :row 2 :row-span 1
+                                             :column 1 :column-span 1
+                                             :shapes [bottom-id]}}
+                                  :height 0.01
+                                  :selrect (grc/make-rect 0 0 100 0.01)
+                                  :points [(gpt/point 0 0) (gpt/point 100 0)
+                                           (gpt/point 100 0) (gpt/point 0 0)]))
+          objects      (make-objects [child top bottom])
+          bounds       (bounds-map-from-objects objects)
+          child-bounds (grc/rect->points (grc/make-rect 0 0 100 0.01))]
+
+      (t/is (mth/close? 60 (msl/child-min-height child child-bounds bounds objects))))))

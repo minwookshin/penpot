@@ -4,41 +4,21 @@
 //
 // Copyright (c) KALEIDOS SUBSIDIARY SL
 
+// refactor/ stays for the input placeholder (%input-element-label), which
+// moves with the inputs.
 @use "refactor/common-refactor.scss" as deprecated;
-@use "ds/_utils.scss" as *;
-@use "ds/typography.scss" as t;
+@use "ds/typography.scss" as *;
 
-.modal-overlay {
-  @extend %modal-overlay-base;
+// Wraps header, content and footer of the DS dialog: it takes no room in the
+// DS layout.
+.dialog-form {
+  display: contents;
 }
 
-.modal-container {
-  @extend %modal-container-base;
-}
+.modal-message {
+  @include use-typography("body-large");
 
-.modal-header {
-  margin-block-end: var(--sp-xxl);
-}
-
-.modal-title {
-  @include t.use-typography("headline-large");
-
-  color: var(--modal-title-foreground-color);
-}
-
-.modal-close-btn {
-  @extend %modal-close-btn-base;
-}
-
-.modal-content {
-  margin-block-end: var(--sp-xxl);
   color: var(--color-foreground-secondary);
-
-  @include t.use-typography("body-large");
-}
-
-.team-form {
-  min-inline-size: px2rem(400);
 }
 
 .group-name-input {
@@ -47,29 +27,14 @@
   margin-block-end: var(--sp-s);
 }
 
+// The label comes from the legacy fm/input markup: it has no class.
 .group-name-input label {
   display: flex;
   flex-direction: column;
   gap: var(--sp-xs);
   align-items: flex-start;
-  width: 100%;
+  inline-size: 100%;
   border: none;
   background-color: transparent;
-  height: 100%;
-}
-
-.action-buttons {
-  @extend %modal-action-btns;
-}
-
-.cancel-button {
-  @extend %modal-cancel-btn;
-}
-
-.accept-btn {
-  @extend %modal-accept-btn;
-
-  &.danger {
-    @extend %modal-danger-btn;
-  }
+  block-size: 100%;
 }

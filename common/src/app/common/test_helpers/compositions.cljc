@@ -10,8 +10,11 @@
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.geom.point :as gpt]
+   [app.common.geom.shapes :as gsh]
+   [app.common.logic.duplicate :as cld]
    [app.common.logic.libraries :as cll]
    [app.common.logic.shapes :as cls]
+   [app.common.logic.swap :as clsw]
    [app.common.logic.variants :as clv]
    [app.common.test-helpers.components :as thc]
    [app.common.test-helpers.files :as thf]
@@ -19,6 +22,7 @@
    [app.common.test-helpers.shapes :as ths]
    [app.common.types.container :as ctn]
    [app.common.types.shape :as cts]
+   [app.common.types.shape.layout :as ctl]
    [app.common.types.text :as txt]))
 
 ;; ----- File building
@@ -58,6 +62,14 @@
                                 :name "Group1"}
                                params)))
 
+(defn fit-group
+  "Fit the group `group-label` to its children, as the editor does once
+  they are in it."
+  [file group-label]
+  (thf/apply-changes file {:redo-changes [{:type    :reg-objects
+                                           :page-id (:id (thf/current-page file))
+                                           :shapes  [(thi/id group-label)]}]}))
+
 (defn add-frame-with-child
   [file frame-label child-label & {:keys [frame-params child-params]}]
   ;; Generated shape tree:
@@ -73,7 +85,10 @@
 
 (defn add-frame-with-text
   [file frame-label child-label text & {:keys [frame-params child-params]}]
-  (let [shape (-> (cts/setup-shape {:type :text :x 0 :y 0 :grow-type :auto-width})
+  (let [;; the geometry `child-params` gives goes into the setup, which derives
+        ;; the shape's corners from it
+        shape (-> (cts/setup-shape (merge {:type :text :x 0 :y 0 :grow-type :auto-width}
+                                          (select-keys child-params [:x :y :width :height])))
                   (update :content txt/change-text text)
                   (assoc :position-data nil
                          :parent-label frame-label))]
@@ -82,6 +97,35 @@
         (ths/add-sample-shape child-label
                               (merge shape
                                      child-params)))))
+
+(defn add-grid-frame
+  [file frame-label & {:keys [] :as params}]
+  ;; Generated shape tree:
+  ;; :frame-label [:name Frame1 :layout :grid], with no rows, columns or cells
+  (add-frame file frame-label (merge {:layout :grid
+                                      :layout-grid-dir :row
+                                      :layout-grid-rows []
+                                      :layout-grid-columns []
+                                      :layout-grid-cells {}}
+                                     params)))
+
+(defn place-in-grid-columns
+  "Give the grid frame `frame-label` one row and `columns` flex columns, and
+   put each child of it in `labels-by-column` (1-based column -> label) in
+   the cell of that column."
+  [file frame-label columns labels-by-column]
+  (let [frame (reduce (fn [frame _] (ctl/add-grid-column frame {:type :flex :value 1}))
+                      (ctl/add-grid-row (ths/get-shape file frame-label) {:type :flex :value 1})
+                      (range columns))
+        cells (reduce-kv (fn [cells column label]
+                           (let [[id _] (d/seek #(= column (:column (val %))) cells)]
+                             (assoc-in cells [id :shapes] [(thi/id label)])))
+                         (:layout-grid-cells frame)
+                         labels-by-column)]
+    (-> file
+        (ths/update-shape frame-label :layout-grid-rows (:layout-grid-rows frame))
+        (ths/update-shape frame-label :layout-grid-columns (:layout-grid-columns frame))
+        (ths/update-shape frame-label :layout-grid-cells cells))))
 
 (defn add-minimal-component
   [file component-label root-label
@@ -381,8 +425,10 @@
     (thf/apply-changes file changes :validate? false)))
 
 (defn swap-component-
-  "Swap the specified shape by the component specified by component-tag"
-  [file shape component-tag & {:keys [page-label propagate-fn keep-touched? new-shape-label library]}]
+  "Swap the specified shape by the component specified by component-tag. With
+  `as-slot?`, store the swap the way files older than the
+  `:swap-group` override do."
+  [file shape component-tag & {:keys [page-label propagate-fn keep-touched? new-shape-label library as-slot?]}]
   (let [page    (if page-label
                   (thf/get-page file page-label)
                   (thf/current-page file))
@@ -390,49 +436,57 @@
                     (some? library)
                     (assoc (:id library) library))
         library   (or library file)
+        slot      (when as-slot? (thc/swap-slot-of file libraries shape))
 
         orig-shapes (when keep-touched? (cfh/get-children-with-self (:objects page) (:id shape)))
 
+        keep-props-values (clsw/get-kept-values shape (true? keep-touched?))
+
         [new-shape _all-parents changes]
-        (cll/generate-component-swap (pcb/empty-changes)
-                                     (:objects page)
-                                     shape
-                                     (:data library)
-                                     page
-                                     libraries
-                                     (->  (thc/get-component library component-tag)
-                                          :id)
-                                     0
-                                     nil
-                                     {}
-                                     (true? keep-touched?))
+        (clsw/generate-component-swap (pcb/empty-changes)
+                                      (:objects page)
+                                      shape
+                                      (:data library)
+                                      page
+                                      libraries
+                                      (->  (thc/get-component library component-tag)
+                                           :id)
+                                      0
+                                      nil
+                                      keep-props-values
+                                      (true? keep-touched?))
 
         [changes _] (if keep-touched?
                       (clv/generate-keep-touched changes new-shape shape orig-shapes page libraries (:data file))
                       [changes nil])
 
+        changes (cll/generate-main-propagation changes (:id file) libraries)
 
-        file' (thf/apply-changes file changes :validate? (not propagate-fn))]
+        ;; the old form does not validate any more
+        file' (cond-> (thf/apply-changes file changes :validate? (not as-slot?))
+                as-slot?
+                (thc/store-swap-as-slot libraries (:id new-shape) slot))]
     (when new-shape-label
       (thi/rm-id! (:id new-shape))
       (thi/set-id! new-shape-label (:id new-shape)))
     (if propagate-fn
-      (-> (propagate-fn file')
-          (thf/validate-file!))
+      (cond-> (propagate-fn file')
+        (not as-slot?) (thf/validate-file!))
       file')))
 
 (defn swap-component-in-shape
-  [file shape-tag component-tag & {:keys [page-label propagate-fn keep-touched? new-shape-label library]}]
+  [file shape-tag component-tag & {:keys [page-label propagate-fn keep-touched? new-shape-label library as-slot?]}]
   (swap-component- file (ths/get-shape file shape-tag :page-label page-label)
                    component-tag
                    :page-label page-label
                    :propagate-fn propagate-fn
                    :keep-touched? keep-touched?
                    :new-shape-label new-shape-label
-                   :library library))
+                   :library library
+                   :as-slot? as-slot?))
 
 (defn swap-component-in-first-child
-  [file shape-tag component-tag & {:keys [page-label propagate-fn library]}]
+  [file shape-tag component-tag & {:keys [page-label propagate-fn library as-slot?]}]
   (let [first-child-id (->> (ths/get-shape file shape-tag :page-label page-label)
                             :shapes
                             first)]
@@ -441,7 +495,35 @@
                      component-tag
                      :page-label page-label
                      :propagate-fn propagate-fn
-                     :library library)))
+                     :library library
+                     :as-slot? as-slot?)))
+
+(defn change-shape
+  "Applies `update-fn` to the shape identified by shape-tag. With
+  `ignore-touched` the change is not an override, as when a layout changes it."
+  [file shape-tag update-fn & {:keys [ignore-touched]}]
+  (let [page (thf/current-page file)]
+    (thf/apply-changes
+     file
+     (cls/generate-update-shapes (pcb/empty-changes nil (:id page))
+                                 #{(thi/id shape-tag)}
+                                 update-fn
+                                 (:objects page)
+                                 {:ignore-touched ignore-touched}))))
+
+(defn move-shape-tree
+  "Moves the shape identified by shape-tag and its children by `delta`. With
+  `ignore-touched` the move is not an override, as when a layout moves it."
+  [file shape-tag delta & {:keys [ignore-touched]}]
+  (let [page    (thf/current-page file)
+        objects (:objects page)]
+    (thf/apply-changes
+     file
+     (cls/generate-update-shapes (pcb/empty-changes nil (:id page))
+                                 (cfh/get-children-ids-with-self objects (thi/id shape-tag))
+                                 #(gsh/move % delta)
+                                 objects
+                                 {:ignore-touched ignore-touched}))))
 
 (defn update-color
   "Update the first fill color for the shape identified by shape-tag"
@@ -531,14 +613,14 @@
         shape (ths/get-shape file shape-tag :page-label page-label)
         changes
         (-> (pcb/empty-changes nil)
-            (cll/generate-duplicate-changes (:objects page)         ;; objects
+            (cld/generate-duplicate-changes (:objects page)         ;; objects
                                             page                    ;; page
                                             #{(:id shape)}          ;; ids
                                             (gpt/point 0 0)         ;; delta
                                             {(:id  file) file}      ;; libraries
                                             (:data file)            ;; library-data
                                             (:id file))             ;; file-id
-            (cll/generate-duplicate-changes-update-indices (:objects page)  ;; objects
+            (cld/generate-duplicate-changes-update-indices (:objects page)  ;; objects
                                                            #{(:id shape)}))
         file' (thf/apply-changes file changes :validate? (not propagate-fn))]
     (if propagate-fn

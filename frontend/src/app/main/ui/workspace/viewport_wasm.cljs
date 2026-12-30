@@ -11,11 +11,15 @@
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
    [app.common.geom.shapes :as gsh]
+   [app.common.render-wasm.api.select :as wselect]
+   [app.common.render-wasm.wasm :as wasm]
    [app.common.types.color :as clr]
    [app.common.types.component :as ctk]
    [app.common.types.shape :as cts]
    [app.common.types.shape.layout :as ctl]
+   [app.main.data.event :as ev]
    [app.main.data.modal :as modal]
+   [app.main.data.notifications :as ntf]
    [app.main.data.workspace :as dw]
    [app.main.data.workspace.transforms :as dwt]
    [app.main.data.workspace.variants :as dwv]
@@ -25,18 +29,17 @@
    [app.main.ui.context :as ctx]
    [app.main.ui.flex-controls :as mfc]
    [app.main.ui.hooks :as ui-hooks]
+   [app.main.ui.hooks.wasm-effect :refer [with-wasm-effect]]
    [app.main.ui.measurements :as msr]
    [app.main.ui.workspace.shapes.path.editor :refer [path-editor*]]
    [app.main.ui.workspace.shapes.text.editor :as editor-v1]
    [app.main.ui.workspace.shapes.text.text-edition-outline :refer [text-edition-outline*]]
-   [app.main.ui.workspace.shapes.text.v2-editor :as editor-v2]
    [app.main.ui.workspace.shapes.text.v3-editor :as editor-v3]
    [app.main.ui.workspace.top-toolbar :refer [top-toolbar*]]
    [app.main.ui.workspace.viewport.actions :as actions]
    [app.main.ui.workspace.viewport.comments :as comments]
    [app.main.ui.workspace.viewport.debug :as wvd]
    [app.main.ui.workspace.viewport.drawarea :as drawarea]
-   [app.main.ui.workspace.viewport.frame-grid :as frame-grid]
    [app.main.ui.workspace.viewport.gradients :as gradients]
    [app.main.ui.workspace.viewport.grid-layout-editor :as grid-layout]
    [app.main.ui.workspace.viewport.guides :as guides]
@@ -57,8 +60,10 @@
    [app.main.ui.workspace.viewport.viewport-ref :as vp-ref :refer [create-viewport-ref]]
    [app.main.ui.workspace.viewport.widgets :as widgets]
    [app.render-wasm.api :as wasm.api]
+   [app.render-wasm.api.webgl :as webgl]
    [app.render-wasm.rulers-state :as rs]
    [app.util.debug :as dbg]
+   [app.util.i18n :refer [tr]]
    [app.util.text-editor :as ted]
    [app.util.theme :as theme]
    [app.util.timers :as ts]
@@ -68,6 +73,9 @@
    [rumext.v2 :as mf]))
 
 ;; --- Viewport
+
+;; The retry limit counts attempts after the first initialization failure.
+(def ^:private ^:const max-init-retries 3)
 
 (defn- apply-modifiers-to-objects
   [objects modifiers]
@@ -201,9 +209,21 @@
           [base-objects wasm-modifiers]
           (apply-modifiers-to-selected selected base-objects wasm-modifiers))
 
-        selected-shapes   (->> selected
-                               (into [] (keep (d/getf objects-modified)))
-                               (not-empty))
+        selected-shapes   (mf/with-memo [selected objects-modified]
+                            (->> selected
+                                 (into [] (keep (d/getf objects-modified)))
+                                 (not-empty)))
+
+        ;; True when at least one selected shape can be alt-duplicated.
+        ;; Inner shapes of component copies are excluded by ctk/allow-duplicate?
+        can-alt-duplicate? (mf/with-memo [selected base-objects]
+                             (some #(ctk/allow-duplicate? base-objects %)
+                                   (map (d/getf base-objects) selected)))
+
+        selected-shapes'  (ui-hooks/use-throttle 100 selected-shapes)
+        badge-shapes      (if (= transform :resize)
+                            selected-shapes'
+                            selected-shapes)
         ;; STATE
         alt?                 (mf/use-state false)
         shift?               (mf/use-state false)
@@ -240,11 +260,12 @@
         last-vern-ref     (mf/use-ref nil)
 
         ;; WASM grid overlay was visible last run (`hover-grid?` true). Used so `clear-grid`
-        ;; (expensive: `_hide_grid` + full `request-render`) runs only when hiding the overlay.
+        ;; runs only when hiding the overlay.
         prev-hover-grid-shown?-ref (mf/use-ref false)
 
         ;; STATE REFS
         disable-paste-ref (mf/use-ref false)
+        pointer-down-pos-ref (mf/use-ref nil)
         in-viewport-ref   (mf/use-ref false)
 
         ;; STREAMS
@@ -310,7 +331,7 @@
         context-loss-overlay? (mf/deref wasm.api/context-loss-overlay?)
         transition-reveal-rulers? (mf/deref wasm.api/transition-reveal-rulers?)
 
-        on-click          (actions/on-click hover selected edition path-drawing? drawing-tool space? selrect z?)
+        on-click          (actions/on-click hover selected edition path-drawing? drawing-tool space? selrect z? pointer-down-pos-ref)
         on-context-menu   (actions/on-context-menu hover hover-ids read-only?)
         on-double-click   (actions/on-double-click hover hover-ids selected hover-top-frame-id path-drawing? base-objects edition drawing-tool z? read-only?)
 
@@ -322,6 +343,7 @@
         on-pointer-down   (actions/on-pointer-down @hover selected edition drawing-tool text-editing? path-editing? grid-editing?
                                                    path-drawing? create-comment? space? panning z? read-only?)
 
+        on-pointer-down-capture (actions/on-pointer-down-capture pointer-down-pos-ref)
         on-pointer-up     (actions/on-pointer-up disable-paste-ref)
 
         on-pointer-enter  (actions/on-pointer-enter in-viewport-ref)
@@ -341,7 +363,8 @@
         show-cursor-tooltip?     tooltip
         show-draw-area?          drawing-obj
         show-gradient-handlers?  (= (count selected) 1)
-        show-grids?              (and (contains? layout :display-guides) (not page-transition?))
+        display-guides?          (contains? layout :display-guides)
+        show-grids?              (and display-guides? (not page-transition?))
 
         show-frame-outline?      (and (= transform :move) (not panning) (not page-transition?))
         show-outlines?           (and (nil? transform)
@@ -442,26 +465,52 @@
     ;;       canvas, even though we are not using `page-id` inside the hook.
     ;;       We think moving this out to a handler will make the render code
     ;;       harder to follow through.
-    (mf/with-effect [page-id]
+    (with-wasm-effect [page-id]
       (when-let [canvas (mf/ref-val canvas-ref)]
         (let [timeout-id-ref   (volatile! nil)
               unmounted?       (volatile! false)
-              modal-shown?     (volatile! false)
+              failure-shown?   (volatile! false)
+              init-error       (volatile! nil)
 
-              show-unavailable
+              show-init-failure
               (fn []
-                (when-not (or @unmounted? @modal-shown?)
-                  (vreset! modal-shown? true)
+                (when-not (or @unmounted? @failure-shown?)
+                  (vreset! failure-shown? true)
                   (reset! canvas-init? false)
-                  (st/emit! (modal/show {:type :webgl-unavailable}))))
+                  (let [busy?   (and (nil? @init-error) (webgl/renderer-busy? wasm/internal-module))
+                        notice  (if busy?
+                                  (ntf/error (tr "webgl.renderer-busy.toast"))
+                                  (modal/show {:type :webgl-unavailable}))
+                        context (assoc (webgl/get-environment) ::ev/origin "workspace")
+                        failure (if busy?
+                                  (assoc context
+                                         ::ev/name "wasm-renderer-busy"
+                                         :hint "renderer already owns state"
+                                         :canvas-present (some? wasm/canvas))
+                                  (assoc context
+                                         ::ev/name "webgl-unavailable"
+                                         :hint (or @init-error "no webgl2 context")))]
+                    (st/emit! notice (ev/event failure)))))
+
+              show-load-failure
+              (fn []
+                (when-not (or @unmounted? @failure-shown?)
+                  (vreset! failure-shown? true)
+                  ;; The render-wasm-load-failed event is sent by the loader
+                  ;; itself, wherever the module was first requested.
+                  (let [reason (or (:reason (wasm.api/get-module-load-failure))
+                                   :unknown)]
+                    (st/emit! (modal/show {:type :webgl-unavailable :reason reason})))))
 
               try-init
               (fn try-init [retries]
                 (when-not @unmounted?
+                  (vreset! init-error nil)
                   (let [init? (try
                                 (wasm.api/init-canvas-context canvas)
                                 (catch :default e
                                   (js/console.error "Error initializing canvas context:" e)
+                                  (vreset! init-error (ex-message e))
                                   false))]
                     (cond
                       init?
@@ -472,25 +521,26 @@
                                (js/setTimeout #(try-init (dec retries)) 200))
 
                       :else
-                      (show-unavailable)))))]
+                      (show-init-failure)))))]
           (reset! canvas-init? false)
           (->> @wasm.api/module
                (p/fmap (fn [ready?]
-                         (when ready?
-                           (try-init 3)))))
+                         (if ready?
+                           (try-init max-init-retries)
+                           (show-load-failure)))))
           (fn []
             (vreset! unmounted? true)
             (when-let [timeout-id @timeout-id-ref]
               (js/clearTimeout timeout-id))
             (wasm.api/clear-canvas)))))
 
-    (mf/with-effect [show-text-editor? workspace-editor-state edition @canvas-init? @initialized?]
+    (with-wasm-effect [show-text-editor? workspace-editor-state edition @canvas-init? @initialized?]
       (let [active-editor-state (get workspace-editor-state edition)]
         (when (and show-text-editor? active-editor-state @canvas-init? @initialized?)
           (let [content (-> active-editor-state
                             (ted/get-editor-current-content)
                             (ted/export-content))]
-            (wasm.api/use-shape edition)
+            (wselect/use-shape edition)
             (wasm.api/set-shape-text-content edition content)
             (let [dimension (wasm.api/get-text-dimensions)]
               (st/emit! (dwt/resize-text-editor edition dimension))
@@ -506,16 +556,16 @@
                         (ts/raf (fn [_] (wasm.api/render-sync)))))]
           cancel)))
 
-    (mf/with-effect [vport]
+    (with-wasm-effect [vport]
       (when (and @canvas-init? @initialized?)
         (wasm.api/resize-canvas! (mf/ref-val canvas-ref))
         (wasm.api/set-view-box zoom vbox)))
 
-    (mf/with-effect [@canvas-init? preview-blend]
+    (with-wasm-effect [@canvas-init? preview-blend]
       (when (and @canvas-init? preview-blend)
         (wasm.api/request-render "with-effect")))
 
-    (mf/with-effect [@canvas-init? vern zoom vbox background]
+    (with-wasm-effect [@canvas-init? vern zoom vbox background]
       (when @canvas-init?
         (if (not @initialized?)
           (do
@@ -529,17 +579,35 @@
             ;; is set.
             (wasm.api/initialize-viewport base-objects zoom vbox
                                           :background background
+                                          :page-id page-id
                                           :on-shapes-ready
                                           (fn []
                                             ;; The target page's shapes are now loaded; arm
                                             ;; the transition so the next full frame (the one
                                             ;; that actually shows this page) removes the blur.
+                                            ;; Position-data waits for `::page-painted` so
+                                            ;; WASM text layout does not contest the reveal.
                                             (wasm.api/arm-page-transition-end!)
-                                            (st/emit! (dw/update-page-position-data))))
+                                            (st/emit! (dw/page-shapes-loaded page-id)
+                                                      (dw/schedule-page-position-data
+                                                       file-id page-id))))
             (reset! initialized? true))
 
           (when (and (some? vern) (not= vern (mf/ref-val last-vern-ref)))
-            (wasm.api/initialize-viewport base-objects zoom vbox :background background)
+            ;; Version restore / preview reload the same page-id without a
+            ;; page transition, so paint would never fire. Schedule
+            ;; position-data first so its watch is subscribed, then emit
+            ;; page-painted once shapes are in WASM. Post-load work
+            ;; (deleted-font scan, text layout) must not race
+            ;; `_init_shapes_pool` / text upload.
+            (wasm.api/initialize-viewport base-objects zoom vbox
+                                          :background background
+                                          :page-id page-id
+                                          :on-shapes-ready
+                                          (fn []
+                                            (st/emit! (dw/schedule-page-position-data
+                                                       file-id page-id))
+                                            (wasm.api/emit-page-painted page-id)))
             (mf/set-ref-val! last-vern-ref vern)))))
 
     (mf/with-effect [focus]
@@ -548,27 +616,27 @@
                     (wasm.api/clear-focus-mode)
                     (wasm.api/set-focus-mode focus)))))
 
-    (mf/with-effect [background]
+    (with-wasm-effect [background]
       (when (and @canvas-init? @initialized?)
         (wasm.api/set-canvas-background background)))
 
     ;; Grid overlay: `clear-grid` must run only when the overlay was shown and is now off
     ;; (e.g. leave grid frame, or `page-transition?`). Do not call it on every
     ;; `hover-top-frame-id` change while not hovering a grid frame.
-    (mf/with-effect [@canvas-init? hover-grid?]
+    (with-wasm-effect [@canvas-init? hover-grid?]
       (when @canvas-init?
         (when (and (not hover-grid?) (mf/ref-val prev-hover-grid-shown?-ref))
           (wasm.api/clear-grid))
         (mf/set-ref-val! prev-hover-grid-shown?-ref hover-grid?)))
 
-    (mf/with-effect [@canvas-init? has-grid? hover-grid?
-                     (if (and has-grid? hover-grid?) @hover-top-frame-id ::no-grid-hover-id)]
+    (with-wasm-effect [@canvas-init? has-grid? hover-grid?
+                       (if (and has-grid? hover-grid?) @hover-top-frame-id ::no-grid-hover-id)]
       (when (and @canvas-init? hover-grid?)
         (wasm.api/show-grid @hover-top-frame-id)))
 
     ;; Rulers-wasm: push visibility / offsets / selection band into the
     ;; render-wasm overlay (always active, no feature flag).
-    (mf/with-effect [@canvas-init?]
+    (with-wasm-effect [@canvas-init?]
       (when @canvas-init?
         (wasm.api/push-ruler-theme-colors!)
         (theme/add-color-scheme-listener!
@@ -579,7 +647,7 @@
     ;; Text-editor-wasm: push the theme colors (selection background, caret)
     ;; into the WASM text editor so the selection follows the design tokens per
     ;; theme (purple on light, teal on dark) instead of a hardcoded default.
-    (mf/with-effect [@canvas-init?]
+    (with-wasm-effect [@canvas-init?]
       (when @canvas-init?
         (wasm.api/text-editor-apply-theme)
         (theme/add-color-scheme-listener!
@@ -594,57 +662,63 @@
     ;; off a progressive tile-by-tile re-render that flashes) or a cached-atlas
     ;; blit (whose scale-capped atlas flashes crisp->blurry on zoomed-in views,
     ;; e.g. when the text editor opens at high zoom).
-    (mf/with-effect [@canvas-init? frame-visible?]
+    (with-wasm-effect [@canvas-init? frame-visible?]
       (when @canvas-init?
         (wasm.api/set-rulers-frame-visible! frame-visible?)
         (wasm.api/render-from-backbuffer!)))
 
-    (mf/with-effect [@canvas-init? show-rulers?]
+    (with-wasm-effect [@canvas-init? show-rulers?]
       (when @canvas-init?
         (wasm.api/set-rulers-visible! show-rulers?)
         (wasm.api/render-from-backbuffer!)))
 
-    (mf/with-effect [@canvas-init? show-rulers? offset-x offset-y]
+    (with-wasm-effect [@canvas-init? show-rulers? offset-x offset-y]
       (when (and @canvas-init? show-rulers?)
         (wasm.api/set-rulers-offsets! offset-x offset-y)))
 
-    (mf/with-effect [@canvas-init? show-rulers?
-                     (some-> ruler-selection :x) (some-> ruler-selection :y)
-                     (some-> ruler-selection :width) (some-> ruler-selection :height)]
+    (with-wasm-effect [@canvas-init? show-rulers?
+                       (some-> ruler-selection :x) (some-> ruler-selection :y)
+                       (some-> ruler-selection :width) (some-> ruler-selection :height)]
       (when (and @canvas-init? show-rulers?)
         (wasm.api/set-rulers-selection! ruler-selection)
         (wasm.api/render-from-backbuffer!)))
 
     ;; Paint background + rulers instantly, before shapes finish loading. Runs
     ;; after the ruler push effects so the WASM ruler state is already set.
-    (mf/with-effect [@canvas-init? page-id]
+    (with-wasm-effect [@canvas-init? page-id]
       (when @canvas-init?
         (wasm.api/render-ui-only)))
 
     ;; Ruler guides: push the WASM-visible guide set to the render engine.
     ;; `wasm-guides` is also passed to the SVG overlay for index-based hit
     ;; testing — it must stay in sync with what we serialize here.
-    (mf/with-effect [@canvas-init? wasm-guides objects]
+    (with-wasm-effect [@canvas-init? wasm-guides objects]
       (when @canvas-init?
         (wasm.api/set-guides wasm-guides objects)))
 
+    ;; Not tied to `page-transition?`: the grids are drawn into the tiles, so
+    ;; the snapshot a page transition shows keeps them.
+    (with-wasm-effect [@canvas-init? display-guides?]
+      (when @canvas-init?
+        (wasm.api/set-frame-grids-visible display-guides?)))
+
     (hooks/setup-dom-events zoom disable-paste-ref in-viewport-ref read-only? drawing-tool path-drawing?)
     (hooks/setup-viewport-size vport viewport-ref)
-    (hooks/setup-cursor cursor alt? mod? space? panning drawing-tool path-drawing? path-editing? (get path-bar-state :drag-cursor) z? read-only?)
+    (hooks/setup-cursor cursor alt? mod? space? panning drawing-tool path-drawing? path-editing? (get path-bar-state :drag-cursor) z? read-only? can-alt-duplicate?)
     (hooks/setup-keyboard alt? mod? space? z? shift?)
     (hooks/setup-hover-shapes page-id move-stream base-objects selected mod? hover measure-hover
                               hover-ids hover-top-frame-id @hover-disabled? focus zoom show-measures? read-only? transform)
     (hooks/setup-shortcuts path-editing? path-drawing? text-editing? grid-editing?)
     (hooks/setup-active-frames base-objects hover-ids selected active-frames zoom transform vbox)
 
-    (mf/with-effect [path-editing? edition @initialized?]
+    (with-wasm-effect [path-editing? edition @initialized?]
       (when (and path-editing? edition @initialized?)
-        (wasm.api/use-shape edition)
+        (wselect/use-shape edition)
         (wasm.api/set-shape-hidden true)
         (wasm.api/request-render "start-path-edition")
         (fn []
           (when (wasm.api/initialized?)
-            (wasm.api/use-shape edition)
+            (wselect/use-shape edition)
             (wasm.api/set-shape-hidden false)
             (wasm.api/request-render "stop-path-edition")))))
 
@@ -731,6 +805,7 @@
        :on-drag-end      on-drag-end
        :on-drop          on-drop
        :on-pointer-down  on-pointer-down
+       :on-pointer-down-capture on-pointer-down-capture
        :on-pointer-enter on-pointer-enter
        :on-pointer-leave on-pointer-leave
        :on-pointer-move  on-pointer-move
@@ -753,11 +828,6 @@
            [:> editor-v3/text-editor* {:shape editing-shape
                                        :canvas-ref canvas-ref
                                        :ref text-editor-ref}]
-
-           (features/active-feature? @st/state "text-editor/v2")
-           [:& editor-v2/text-editor {:shape editing-shape
-                                      :canvas-ref canvas-ref
-                                      :ref text-editor-ref}]
 
            :else [:& editor-v1/text-editor-svg {:shape editing-shape
                                                 :ref text-editor-ref}]))
@@ -806,22 +876,25 @@
            :zoom zoom}])
 
        (when (and (seq selected-shapes)
-                  (not transform)
+                  (or (not transform) (contains? #{:resize :move} transform))
                   (not text-editing?)
                   (not edition)
                   (not read-only?)
                   (not mode-inspect?)
                   (not page-transition?))
          [:> msr/selection-size-badge*
-          {:shapes selected-shapes
-           :zoom zoom}])
+          {:shapes badge-shapes
+           :zoom zoom
+           :vbox vbox}])
 
        (when show-measures?
          [:> msr/measurement*
           {:bounds vbox
            :selected-shapes selected-shapes
            :frame selected-frame
-           :hover-shape @measure-hover
+           ;; The current shape: a rollback may have removed or changed it
+           ;; since the pointer last moved
+           :hover-shape (some->> @measure-hover :id (get base-objects))
            :zoom zoom}])
 
        (when show-padding?
@@ -856,6 +929,7 @@
        (when-not shapes-loading?
          [:> widgets/frame-titles*
           {:objects objects-modified
+           :base-objects base-objects
            :selected selected
            :zoom zoom
            :is-show-artboard-names show-artboard-names?
@@ -881,15 +955,6 @@
            :zoom zoom
            :tool drawing-tool}])
 
-       (when show-grids?
-         [:> frame-grid/frame-grid*
-          {:zoom zoom
-           :selected selected
-           :transform transform
-           :focus focus
-           :vbox vbox
-           :clip-rulers show-rulers?}])
-
        (when show-pixel-grid?
          [:> widgets/pixel-grid* {:vbox vbox
                                   :zoom zoom
@@ -904,6 +969,7 @@
            :page-id page-id
            :selected selected
            :objects objects-modified
+           :base-objects base-objects
            :focus focus}])
 
        (when show-snap-distance?

@@ -122,10 +122,10 @@
   [track-list]
   (let [calc-tracks-total-frs
         (fn [acc {:keys [type value]}]
-          (let [value (max 1 value)]
-            (cond-> acc
-              (= type :flex)
-              (+ value))))]
+          ;; only a flex track counts its value, at least one fraction
+          (cond-> acc
+            (= type :flex)
+            (+ (max 1 (or value 0)))))]
     (->> track-list (reduce calc-tracks-total-frs 0))))
 
 (defn tracks-total-autos
@@ -353,8 +353,12 @@
              (reduce
               (fn [alloc cell]
                 (let [shape-id (first (:shapes cell))
-                      from-idx (dec (get cell prop))
-                      to-idx (+ (dec (get cell prop)) (get cell prop-span))
+                      ;; A cell out of sync with the tracks can span past
+                      ;; the last one: keep the slice inside the tracks.
+                      from-idx (-> (dec (get cell prop))
+                                   (mth/clamp 0 (count track-list)))
+                      to-idx (-> (+ (dec (get cell prop)) (get cell prop-span))
+                                 (mth/clamp from-idx (count track-list)))
                       indexed-tracks (subvec (d/enumerate track-list) from-idx to-idx)
 
                       to-allocate
@@ -392,7 +396,10 @@
     (if (empty? tracks)
       min-fr
       (let [{:keys [size type value]} (first tracks)
-            min-fr (if (= type :flex) (max min-fr (/ size value)) min-fr)]
+            ;; A 0fr track takes no free space, so it sets no minimum
+            min-fr (if (and (= type :flex) (pos? value))
+                     (max min-fr (/ size value))
+                     min-fr)]
         (recur (rest tracks) (double min-fr))))))
 
 (defn calc-layout-data
@@ -437,12 +444,19 @@
                children)
 
          ;; Initialize tracks
+         ;; a grid that hugs its content along an axis sizes its percent tracks
+         ;; there by their content, as their percentages would depend on its size
+         hugged
+         (fn [tracks hug?]
+           (cond->> tracks
+             hug? (mapv #(cond-> % (= :percent (:type %)) (assoc :type :auto :value nil)))))
+
          column-tracks
-         (->> layout-grid-columns
+         (->> (hugged layout-grid-columns auto-width?)
               (mapv (partial calculate-initial-track-size bound-width)))
 
          row-tracks
-         (->> layout-grid-rows
+         (->> (hugged layout-grid-rows auto-height?)
               (mapv (partial calculate-initial-track-size bound-height)))
 
          ;; Go through cells to adjust auto sizes for span=1. Base is the max of its children
@@ -513,7 +527,7 @@
            (max column-gap (/ (- bound-width column-total-size) (inc num-columns)))
 
            (= :space-around (:layout-justify-content parent))
-           (max column-gap (/ (- bound-width column-total-size) num-columns))
+           (max column-gap (if (zero? num-columns) column-gap (/ (- bound-width column-total-size) num-columns)))
 
            (= :space-between (:layout-justify-content parent))
            (max column-gap (if (= num-columns 1) column-gap (/ (- bound-width column-total-size) (dec num-columns))))
@@ -531,7 +545,7 @@
            (max row-gap (/ (- bound-height row-total-size) (inc num-rows)))
 
            (= :space-around (:layout-align-content parent))
-           (max row-gap (/ (- bound-height row-total-size) num-rows))
+           (max row-gap (if (zero? num-rows) row-gap (/ (- bound-height row-total-size) num-rows)))
 
            (= :space-between (:layout-align-content parent))
            (max row-gap (if (= num-rows 1) row-gap (/ (- bound-height row-total-size) (dec num-rows))))

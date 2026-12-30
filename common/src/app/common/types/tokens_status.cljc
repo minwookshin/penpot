@@ -76,9 +76,12 @@
    [:active-set-ids {:optional true} [:set {:gen/max 5} ::sm/uuid]]])
 
 (def schema:tokens-status
-  [:and {:gen/gen (->> (sg/generator schema:tokens-status-attrs)
-                       (sg/fmap #(make-tokens-status %)))}
-   [:fn tokens-status?]])
+  (sm/type-schema
+   {:type ::tokens-status
+    :pred tokens-status?
+    :type-properties {:decode/json #(some-> % make-tokens-status)
+                      :gen/gen (->> (sg/generator schema:tokens-status-attrs)
+                                    (sg/fmap #(make-tokens-status %)))}}))
 
 (def ^:private check-tokens-status-attrs
   (sm/check-fn schema:tokens-status-attrs
@@ -95,6 +98,12 @@
       (update :active-set-ids #(or % #{}))
       (check-tokens-status-attrs)
       (map->TokensStatus)))
+
+(def empty-tokens-status
+  "The status of a file with tokens but no status of its own: every theme
+  and set inactive. One shared instance, because a TokensStatus compares by
+  identity and a new one on every read would look like a change."
+  (make-tokens-status))
 
 ;; === Pretty-print for debugging ===
 

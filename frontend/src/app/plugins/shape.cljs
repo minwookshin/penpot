@@ -12,6 +12,7 @@
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes :as gsh]
    [app.common.json :as json]
+   [app.common.logic.variants :as clv]
    [app.common.path-names :as cpn]
    [app.common.record :as crc]
    [app.common.schema :as sm]
@@ -31,11 +32,14 @@
    [app.common.types.shape.layout :as ctl]
    [app.common.types.shape.radius :as ctsr]
    [app.common.types.shape.shadow :as ctss]
+   [app.common.types.stroke :as types.stroke]
    [app.common.types.text :as txt]
+   [app.common.types.token :as ctt]
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.main.data.exports.assets :as de]
    [app.main.data.exports.wasm :as wasm.exports]
+   [app.main.data.helpers :as dsh]
    [app.main.data.persistence :as dwp]
    [app.main.data.plugins :as dp]
    [app.main.data.workspace :as dw]
@@ -49,6 +53,7 @@
    [app.main.data.workspace.texts :as dwt]
    [app.main.data.workspace.tokens.application :as dwta]
    [app.main.data.workspace.variants :as dwv]
+   [app.main.features :as features]
    [app.main.repo :as rp]
    [app.main.store :as st]
    [app.plugins.exports :as exports]
@@ -64,12 +69,12 @@
    [app.plugins.strokes :as strokes]
    [app.plugins.system-events :as se]
    [app.plugins.text :as text]
-   [app.plugins.tokens :refer [applied-tokens-plugin->applied-tokens token-attr-plugin->token-attr token-attr?]]
+   [app.plugins.tokens :refer [applied-tokens-plugin->applied-tokens expand-token-attrs per-side-stroke-attrs-restricted? per-side-stroke-widths-message token-attr? valid-token-resolution?]]
    [app.plugins.utils :as u]
    [app.util.http :as http]
    [app.util.object :as obj]
    [beicon.v2.core :as rx]
-   [cuerdas.core :as str]))
+   [promesa.core :as p]))
 
 (declare shape-proxy)
 (declare shape-proxy?)
@@ -78,6 +83,24 @@
 
 (defn interaction-proxy? [p]
   (obj/type-of? p "InteractionProxy"))
+
+(defn- valid-interaction-action?
+  [file-id page-id source raw-action interaction]
+  (let [page              (u/locate-page file-id page-id)
+        destination-proxy (obj/get raw-action "destination")
+        destination-id    (:destination interaction)
+        animation-type    (get-in interaction [:animation :animation-type])]
+    (and (sm/validate ctsi/schema:interaction interaction)
+         (ctsi/valid-delay? interaction)
+         ;; Interactions keep a stale destination after switching to an action
+         ;; without one, so only check it for actions that use it
+         (or (not (ctsi/has-destination interaction))
+             (and (or (nil? destination-proxy)
+                      (and (shape-proxy? destination-proxy)
+                           (= file-id (obj/get destination-proxy "$file"))
+                           (= page-id (obj/get destination-proxy "$page"))))
+                  (ctsi/valid-destination? (:objects page) source destination-id)))
+         (ctsi/allowed-animation? (:action-type interaction) animation-type))))
 
 (defn interaction-proxy
   "Proxy over one interaction of a shape.
@@ -106,9 +129,10 @@
        :set
        (fn [_ value]
          (let [value (parser/parse-keyword value)
+               shape (u/locate-shape file-id page-id shape-id)
                index (locate-index)]
            (cond
-             (not (contains? ctsi/event-types value))
+             (not (ctsi/valid-event-type-for-shape? shape value))
              (u/not-valid plugin-id :trigger value)
 
              (not (r/check-permission plugin-id "content:write"))
@@ -120,11 +144,11 @@
              :else
              (do
                (st/emit! (dwi/update-interaction
-                          (u/locate-shape file-id page-id shape-id)
+                          shape
                           index
-                          #(assoc % :event-type value)
+                          #(ctsi/set-event-type % value shape)
                           {:page-id page-id}))
-               (swap! current assoc :event-type value)))))}
+               (swap! current ctsi/set-event-type value shape)))))}
 
       :delay
       {:this true
@@ -156,11 +180,11 @@
        :get #(-> % u/proxy->interaction (format/format-action plugin-id file-id page-id))
        :set
        (fn [self value]
-         (let [params (parser/parse-action value)
-               index  (locate-index)
-               interaction
-               (-> (u/proxy->interaction self)
-                   (d/patch-object params))]
+         (let [shape       (u/locate-shape file-id page-id shape-id)
+               params      (parser/parse-action value)
+               index       (locate-index)
+               interaction (-> (u/proxy->interaction self)
+                               (d/patch-object params))]
            (cond
              (not (r/check-permission plugin-id "content:write"))
              (u/not-valid plugin-id :action "Plugin doesn't have 'content:write' permission")
@@ -170,13 +194,13 @@
              (nil? index)
              (u/not-valid plugin-id :action "The interaction is not part of the shape anymore")
 
-             (not (sm/validate ctsi/schema:interaction interaction))
+             (not (valid-interaction-action? file-id page-id shape value interaction))
              (u/not-valid plugin-id :action interaction)
 
              :else
              (do
                (st/emit! (dwi/update-interaction
-                          (u/locate-shape file-id page-id shape-id)
+                          shape
                           index
                           #(d/patch-object % params)
                           {:page-id page-id}))
@@ -254,21 +278,27 @@
       (st/emit! (dwsh/update-shapes [id] #(assoc % :fills value))))))
 
 (defn commit-strokes!
-  [plugin-id ^js self value]
-  (let [id    (obj/get self "$id")
-        value (parser/parse-strokes value)]
-    (cond
-      (not (sm/validate [:vector cts/schema:stroke] value))
-      (u/not-valid plugin-id :strokes value)
+  ([plugin-id self value]
+   (commit-strokes! plugin-id self value nil))
+  ([plugin-id ^js self value options]
+   (let [id    (obj/get self "$id")
+         value (parser/parse-strokes value)]
+     (cond
+       (not (sm/validate [:vector cts/schema:stroke] value))
+       (u/not-valid plugin-id :strokes value)
 
-      (not (r/check-permission plugin-id "content:write"))
-      (u/not-valid plugin-id :strokes "Plugin doesn't have 'content:write' permission")
+       (not (r/check-permission plugin-id "content:write"))
+       (u/not-valid plugin-id :strokes "Plugin doesn't have 'content:write' permission")
 
-      (not (u/page-active? (obj/get self "$page")))
-      (u/not-valid plugin-id :strokes "Cannot modify a page that is not currently active")
+       (not (u/page-active? (obj/get self "$page")))
+       (u/not-valid plugin-id :strokes "Cannot modify a page that is not currently active")
 
-      :else
-      (st/emit! (dwsh/update-shapes [id] #(assoc % :strokes value))))))
+       (and (not (ctt/per-side-stroke-shape? (:type (u/proxy->shape self))))
+            (some #(= :multiple (types.stroke/width-type %)) value))
+       (u/not-valid plugin-id :strokes per-side-stroke-widths-message)
+
+       :else
+       (st/emit! (dwsh/update-shapes [id] #(assoc % :strokes value) options))))))
 
 (defn commit-shadows!
   [plugin-id ^js self value]
@@ -303,6 +333,17 @@
 
       :else
       (st/emit! (dwsh/update-shapes [id] #(assoc % :exports value))))))
+
+(defn- copy-head?
+  [shape]
+  (and (ctk/instance-head? shape) (ctk/in-component-copy? shape)))
+
+(defn swap-keeps-touched?
+  "Whether a swap of a copy of `component` for `target` keeps the copy's
+  overrides: only a switch between variants of one set does, as in the UI."
+  [component target]
+  (and (ctk/is-variant? component)
+       (= (:variant-id component) (:variant-id target))))
 
 (defn shape-proxy? [p]
   (obj/type-of? p "ShapeProxy"))
@@ -339,6 +380,7 @@
 
    (let [data (u/locate-shape file-id page-id id)]
      (-> (obj/reify {:name "ShapeProxy"
+                     :on-set u/check-shape-writable
                      :on-error (u/handle-error plugin-id)}
            :$plugin {:enumerable false :get (fn [] plugin-id)}
            :$id {:enumerable false :get (fn [] id)}
@@ -358,11 +400,8 @@
             :get #(-> % u/proxy->shape :name)
             :set
             (fn [self value]
-              (let [id (obj/get self "$id")
-                    value  (when (string? value) (-> value str/trim cpn/clean-path))
-                    valid? (and (some? value)
-                                (not (str/ends-with? value "/"))
-                                (not (str/blank? value)))]
+              (let [id    (obj/get self "$id")
+                    value (cpn/normalize-path-name value)]
                 (cond
                   (not (r/check-permission plugin-id "content:write"))
                   (u/not-valid plugin-id :name "Plugin doesn't have 'content:write' permission")
@@ -370,7 +409,7 @@
                   (not (u/page-active? page-id))
                   (u/not-valid plugin-id :name "Cannot modify a page that is not currently active")
 
-                  (not valid?)
+                  (nil? value)
                   (u/not-valid plugin-id :name value)
 
                   :else
@@ -412,7 +451,7 @@
 
                 :else
                 (let [id (obj/get self "$id")]
-                  (st/emit! (dwsh/update-shapes [id] #(assoc % :hidden value))))))}
+                  (st/emit! (dwsh/update-shape-flags [id] {:hidden value})))))}
 
            :visible
            {:this true
@@ -431,7 +470,7 @@
 
                 :else
                 (let [id (obj/get self "$id")]
-                  (st/emit! (dwsh/update-shapes [id] #(assoc % :hidden (not value)))))))}
+                  (st/emit! (dwsh/update-shape-flags [id] {:hidden (not value)})))))}
 
            :proportionLock
            {:this true
@@ -534,7 +573,7 @@
             (fn [self value]
               (let [id (obj/get self "$id")]
                 (cond
-                  (not (sm/valid-safe-number? value))
+                  (not (sm/valid-non-negative-safe-number? value))
                   (u/not-valid plugin-id :borderRadiusTopLeft value)
 
                   (not (r/check-permission plugin-id "content:write"))
@@ -553,7 +592,7 @@
             (fn [self value]
               (let [id (obj/get self "$id")]
                 (cond
-                  (not (sm/valid-safe-number? value))
+                  (not (sm/valid-non-negative-safe-number? value))
                   (u/not-valid plugin-id :borderRadiusTopRight value)
 
                   (not (r/check-permission plugin-id "content:write"))
@@ -572,7 +611,7 @@
             (fn [self value]
               (let [id (obj/get self "$id")]
                 (cond
-                  (not (sm/valid-safe-number? value))
+                  (not (sm/valid-non-negative-safe-number? value))
                   (u/not-valid plugin-id :borderRadiusBottomRight value)
 
                   (not (r/check-permission plugin-id "content:write"))
@@ -591,7 +630,7 @@
             (fn [self value]
               (let [id (obj/get self "$id")]
                 (cond
-                  (not (sm/valid-safe-number? value))
+                  (not (sm/valid-non-negative-safe-number? value))
                   (u/not-valid plugin-id :borderRadiusBottomLeft value)
 
                   (not (r/check-permission plugin-id "content:write"))
@@ -973,8 +1012,12 @@
            :strokes
            {:this true
             :get (fn [^js self]
-                   (strokes/format-strokes (-> self u/proxy->shape :strokes)
-                                           #(commit-strokes! plugin-id self %)))
+                   (let [shape (u/proxy->shape self)]
+                     (strokes/format-strokes
+                      (:strokes shape)
+                      #(commit-strokes! plugin-id self %1 %2)
+                      {:per-side-allowed? (ctt/per-side-stroke-shape? (:type shape))
+                       :not-valid (fn [code value] (u/not-valid plugin-id code value))})))
             :set (fn [self value] (commit-strokes! plugin-id self value))}
 
            :layoutChild
@@ -1014,6 +1057,7 @@
            ;; Methods
            :resize
            (fn [width height]
+             (u/check-shape-located file-id page-id id)
              (cond
                (or (not (sm/valid-safe-number? width)) (<= width 0))
                (u/not-valid plugin-id :resize width)
@@ -1054,6 +1098,7 @@
 
            :rotate
            (fn [angle center]
+             (u/check-shape-located file-id page-id id)
              (let [center (when center {:x (obj/get center "x") :y (obj/get center "y")})]
                (cond
                  (not (sm/valid-safe-number? angle))
@@ -1094,6 +1139,10 @@
                (not (u/page-active? page-id))
                (u/not-valid plugin-id :remove "Cannot modify a page that is not currently active")
 
+               (= id uuid/zero)
+               (u/not-valid plugin-id :remove
+                            "Cannot remove the root shape of a page; to clear a page, remove the children of page.root")
+
                :else
                (st/emit! (dwsh/delete-shapes #{id}))))
 
@@ -1119,13 +1168,13 @@
            :setPluginData
            (fn [key value]
              (cond
-               (not (string? key))
+               (not (u/valid-plugin-data-name? key value))
                (u/not-valid plugin-id :setPluginData-key key)
 
-               (and (some? value) (not (string? value)))
+               (not (or (string? value) (identical? value nil)))
                (u/not-valid plugin-id :setPluginData-value value)
 
-               (not (r/check-permission plugin-id "content:write"))
+               (not (r/check-file-permission plugin-id "content:write" file-id))
                (u/not-valid plugin-id :setPluginData "Plugin doesn't have 'content:write' permission")
 
                (not (u/page-active? page-id))
@@ -1155,16 +1204,16 @@
            :setSharedPluginData
            (fn [namespace key value]
              (cond
-               (not (string? namespace))
+               (not (u/valid-plugin-data-name? namespace value))
                (u/not-valid plugin-id :setSharedPluginData-namespace namespace)
 
-               (not (string? key))
+               (not (u/valid-plugin-data-name? key value))
                (u/not-valid plugin-id :setSharedPluginData-key key)
 
-               (and (some? value) (not (string? value)))
+               (not (or (string? value) (identical? value nil)))
                (u/not-valid plugin-id :setSharedPluginData-value value)
 
-               (not (r/check-permission plugin-id "content:write"))
+               (not (r/check-file-permission plugin-id "content:write" file-id))
                (u/not-valid plugin-id :setSharedPluginData "Plugin doesn't have 'content:write' permission")
 
                (not (u/page-active? page-id))
@@ -1236,6 +1285,9 @@
                  (u/changes-component-copy-structure? objects shape child-shape)
                  (u/not-valid plugin-id :appendChild "Cannot change the structure of a component copy")
 
+                 (u/non-main-into-variant-container? shape child)
+                 (u/not-valid plugin-id :appendChild "Only main instances can be added to a variant container")
+
                  :else
                  (st/emit!
                   (dwsh/relocate-shapes #{child-id} id index)
@@ -1274,6 +1326,9 @@
 
                  (u/changes-component-copy-structure? objects shape child-shape)
                  (u/not-valid plugin-id :insertChild "Cannot change the structure of a component copy")
+
+                 (u/non-main-into-variant-container? shape child)
+                 (u/not-valid plugin-id :insertChild "Only main instances can be added to a variant container")
 
                  :else
                  (st/emit!
@@ -1436,18 +1491,22 @@
 
            :bringForward
            (fn []
+             (r/check-writable)
              (st/emit! (dw/vertical-order-selected (z-order-location plugin-id file-id page-id id :up) [id])))
 
            :sendBackward
            (fn []
+             (r/check-writable)
              (st/emit! (dw/vertical-order-selected (z-order-location plugin-id file-id page-id id :down) [id])))
 
            :bringToFront
            (fn []
+             (r/check-writable)
              (st/emit! (dw/vertical-order-selected (z-order-location plugin-id file-id page-id id :top) [id])))
 
            :sendToBack
            (fn []
+             (r/check-writable)
              (st/emit! (dw/vertical-order-selected (z-order-location plugin-id file-id page-id id :bottom) [id])))
 
            ;; COMPONENTS
@@ -1495,8 +1554,8 @@
              (let [objects (u/locate-objects file-id page-id)
                    shape (u/locate-shape file-id page-id id)]
                (when (ctn/in-any-component? objects shape)
-                 (let [[root component] (u/locate-component objects shape)]
-                   (shape-proxy plugin-id (:component-file root) (:main-instance-page component) (:id root))))))
+                 (let [root (ctn/get-instance-root objects shape)]
+                   (shape-proxy plugin-id file-id page-id (:id root))))))
 
            :componentHead
            (fn []
@@ -1511,8 +1570,10 @@
              (let [objects (u/locate-objects file-id page-id)
                    shape (u/locate-shape file-id page-id id)]
                (when (ctn/in-any-component? objects shape)
-                 (when-let [[head component] (u/locate-head-component objects shape)]
-                   (lib-component-proxy plugin-id (:component-file head) (:id component))))))
+                 (let [[head component] (u/locate-head-component objects shape)]
+                   ;; The component is nil when its library is not available
+                   (when (some? component)
+                     (lib-component-proxy plugin-id (:component-file head) (:id component)))))))
 
            :detach
            (fn []
@@ -1523,12 +1584,24 @@
                (not (u/page-active? page-id))
                (u/not-valid plugin-id :detach "Cannot modify a page that is not currently active")
 
+               (not (ctn/detachable? (u/locate-objects file-id page-id) (u/locate-shape file-id page-id id)))
+               (u/not-valid plugin-id :detach "Only a copy that is not inside another copy can be detached")
+
                :else
                (st/emit! (dwl/detach-component id))))
 
            :swapComponent
            (fn [component]
-             (let [shape (u/locate-shape file-id page-id id)]
+             (let [shape            (u/locate-shape file-id page-id id)
+                   objects          (u/locate-objects file-id page-id)
+                   valid-component? (obj/type-of? component "LibraryComponentProxy")
+                   target-file      (when valid-component? (obj/get component "$file"))
+                   target-id        (when valid-component? (obj/get component "$id"))
+                   target-data      (some-> target-file u/locate-file :data)
+                   component        (when (copy-head? shape)
+                                      (u/locate-library-component (:component-file shape) (:component-id shape)))
+                   target           (when target-data
+                                      (dm/get-in target-data [:components target-id]))]
                (cond
                  (not (r/check-permission plugin-id "content:write"))
                  (u/not-valid plugin-id :swapComponent "Plugin doesn't have 'content:write' permission")
@@ -1536,21 +1609,58 @@
                  (not (u/page-active? page-id))
                  (u/not-valid plugin-id :swapComponent "Cannot modify a page that is not currently active")
 
-                 (not (obj/type-of? component "LibraryComponentProxy"))
+                 (not (copy-head? shape))
+                 (u/not-valid plugin-id :swapComponent "The shape is not a component copy head")
+
+                 (not valid-component?)
                  (u/not-valid plugin-id :swapComponent "Component not valid")
 
-                 (not (ctk/in-component-copy? shape))
-                 (u/not-valid plugin-id :swapComponent "The shape is not a component copy instance")
+                 (clv/swap-nesting-loop? objects shape target-data target-id)
+                 (u/not-valid plugin-id :swapComponent "The swap would create a component nesting loop")
 
                  :else
                  (st/emit! (dwl/component-swap shape
-                                               (obj/get component "$file")
-                                               (obj/get component "$id")
-                                               true)))))
+                                               target-file
+                                               target-id
+                                               (swap-keeps-touched? component target))))))
+
+           :updateMain
+           (fn []
+             (let [shape     (u/locate-shape file-id page-id id)
+                   objects   (u/locate-objects file-id page-id)
+                   component (when (:component-id shape)
+                               (u/locate-library-component (:component-file shape) (:component-id shape)))]
+               (cond
+                 (not (r/check-permission plugin-id "content:write"))
+                 (u/not-valid plugin-id :updateMain "Plugin doesn't have 'content:write' permission")
+
+                 (not (r/check-permission plugin-id "library:write"))
+                 (u/not-valid plugin-id :updateMain "Plugin doesn't have 'library:write' permission")
+
+                 (not= file-id (:current-file-id @st/state))
+                 (u/not-valid plugin-id :updateMain "Can only update a component from a copy in the current file")
+
+                 (not (u/page-active? page-id))
+                 (u/not-valid plugin-id :updateMain "Cannot modify a page that is not currently active")
+
+                 (not (and (ctk/instance-head? shape) (ctk/in-component-copy? shape)))
+                 (u/not-valid plugin-id :updateMain "The shape is not a component copy head")
+
+                 (u/inside-component-copy? objects shape)
+                 (u/not-valid plugin-id :updateMain "Cannot update the main from a shape inside another component copy")
+
+                 (or (nil? component) (:deleted component))
+                 (u/not-valid plugin-id :updateMain "The main component does not exist or is deleted")
+
+                 :else
+                 (st/emit! (-> (dwl/update-component-sync id (:component-file shape))
+                               (se/add-event plugin-id))))))
 
            :resetOverrides
            (fn []
-             (let [shape (u/locate-shape file-id page-id id)]
+             (let [shape     (u/locate-shape file-id page-id id)
+                   component (when (ctk/instance-head? shape)
+                               (u/locate-library-component (:component-file shape) (:component-id shape)))]
                (cond
                  (not (r/check-permission plugin-id "content:write"))
                  (u/not-valid plugin-id :resetOverrides "Plugin doesn't have 'content:write' permission")
@@ -1558,8 +1668,14 @@
                  (not (u/page-active? page-id))
                  (u/not-valid plugin-id :resetOverrides "Cannot modify a page that is not currently active")
 
-                 (not (ctk/in-component-copy? shape))
-                 (u/not-valid plugin-id :resetOverrides "The shape is not a component copy instance")
+                 (not (copy-head? shape))
+                 (u/not-valid plugin-id :resetOverrides "The shape is not a component copy head")
+
+                 (not (ctk/instance-head? shape))
+                 (u/not-valid plugin-id :resetOverrides "The shape is not a component copy head")
+
+                 (or (nil? component) (:deleted component))
+                 (u/not-valid plugin-id :resetOverrides "The main component does not exist or is deleted")
 
                  :else
                  (st/emit! (dwl/reset-component id)))))
@@ -1576,74 +1692,84 @@
                  (u/not-valid plugin-id :export "Plugin doesn't have 'content:read' permission")
 
                  :else
-                 (if (and (contains? cf/flags :wasm-export)
-                          (contains? #{:jpeg :webp :png} (:type value :png)))
-                   ;; New export with wasm
-                   (let [uri (wasm.exports/export-image-uri
-                              {:file-id   file-id
-                               :page-id   page-id
-                               :object-id id
-                               :type      (:type value :png)
-                               :scale     (:scale value 1)})]
-                     (js/Promise.
-                      (fn [resolve reject]
-                        (->> (http/send!
-                              {:method :get
-                               :uri uri
-                               :response-type :blob
-                               :omit-default-headers true})
-                             (rx/map :body)
-                             (rx/mapcat #(.arrayBuffer %))
-                             (rx/map #(js/Uint8Array. %))
-                             (rx/tap #(st/emit! (se/event plugin-id "export-shapes" :method "wasm")))
-                             (rx/subs! resolve reject)))))
+                 (let [export-type (:type value :png)
+                       wasm-enabled? (features/active-feature? @st/state "render-wasm/v1")]
+                   (if (and wasm-enabled?
+                            (contains? #{:jpeg :webp :png :pdf :svg} export-type))
+                     ;; Render in the browser with render-wasm.
+                     ;; The Plugin API returns a native Promise. A promesa
+                     ;; thenable is not `instanceof Promise`, and its `then`
+                     ;; keeps the chain rejected when a handler returns a value.
+                     (js/Promise.resolve
+                      (let [reject-closed
+                            #(u/reject-not-valid p/rejected :export "The page must be open to export this shape")]
+                        (if-not (u/page-active? page-id)
+                          (reject-closed)
+                          (-> (u/wait-page-export-ready page-id)
+                              (p/then
+                               (fn [_]
+                                 (if-not (u/page-active? page-id)
+                                   (reject-closed)
+                                   (let [bytes (wasm.exports/export-bytes
+                                                {:file-id   file-id
+                                                 :page-id   page-id
+                                                 :object-id id
+                                                 :type      export-type
+                                                 :scale     (:scale value 1)})]
+                                     (if (and (some? bytes) (pos? (.-byteLength ^js bytes)))
+                                       (do
+                                         (st/emit! (se/event plugin-id "export-shapes" :method "wasm"))
+                                         (js/Uint8Array. bytes))
+                                       (u/reject-not-valid p/rejected :export "Export returned an empty or invalid image"))))))))))
 
-                   ;; Old export through exporter
-                   (let [shape (u/locate-shape file-id page-id id)
-                         payload
-                         {:cmd :export-shapes
-                          :profile-id (:profile-id @st/state)
-                          :wait true
-                          :is-wasm false
-                          :exports [(de/normalize-export {:file-id   file-id
-                                                          :page-id   page-id
-                                                          :object-id id
-                                                          :name      (:name shape)
-                                                          :type      (:type value :png)
-                                                          :suffix    (:suffix value "")
-                                                          :scale     (:scale value 1)})]}]
-                     (js/Promise.
-                      (fn [resolve reject]
-                        ;; The exporter renders the file from its persisted
-                        ;; state, so flush pending local changes and wait until
-                        ;; they are saved before invoking it. Otherwise it may
-                        ;; export a stale/empty shape. (The wasm export above
-                        ;; renders locally and does not need this.)
-                        (st/emit! ::dwp/force-persist)
-                        (->> (rx/concat
-                              (->> (dwp/wait-persisted 5000)
-                                   (rx/ignore))
-                              (rp/cmd! :export payload))
-                             (rx/mapcat (fn [{:keys [uri]}]
-                                          (->> (http/send! {:method :get
-                                                            :uri uri
-                                                            :response-type :blob
-                                                            :omit-default-headers true})
-                                               (rx/map :body))))
-                             (rx/mapcat #(.arrayBuffer %))
-                             (rx/map #(js/Uint8Array. %))
-                             (rx/tap #(st/emit! (se/event plugin-id "export-shapes" :method "exporter")))
-                             (rx/subs! resolve reject)))))))))
-
+                     ;; Render via the exporter service.
+                     (let [shape (u/locate-shape file-id page-id id)
+                           payload
+                           {:cmd :export-shapes
+                            :profile-id (:profile-id @st/state)
+                            :wait true
+                            :is-wasm wasm-enabled?
+                            :tokenscript (contains? cf/flags :tokenscript)
+                            :exports [(de/normalize-export {:file-id   file-id
+                                                            :page-id   page-id
+                                                            :object-id id
+                                                            :name      (:name shape)
+                                                            :type      export-type
+                                                            :suffix    (:suffix value "")
+                                                            :scale     (:scale value 1)})]}]
+                       (js/Promise.
+                        (fn [resolve reject]
+                          ;; Exporter reads persisted file state; flush first
+                          ;; so the export is not stale. Browser WASM above
+                          ;; renders from local state and needs no flush.
+                          (st/emit! ::dwp/force-persist)
+                          (->> (rx/concat
+                                (->> (dwp/wait-persisted 5000)
+                                     (rx/ignore))
+                                (rp/cmd! :export payload))
+                               (rx/mapcat (fn [{:keys [uri]}]
+                                            (->> (http/send! {:method :get
+                                                              :uri uri
+                                                              :response-type :blob
+                                                              :omit-default-headers true})
+                                                 (rx/map :body))))
+                               (rx/mapcat #(.arrayBuffer %))
+                               (rx/map #(js/Uint8Array. %))
+                               (rx/tap #(st/emit! (se/event plugin-id "export-shapes" :method "exporter")))
+                               (rx/subs! resolve reject))))))))))
 
            ;; Interactions
            :addInteraction
            (fn [trigger action delay]
-             (let [interaction
-                   (-> ctsi/default-interaction
-                       (d/patch-object (parser/parse-interaction trigger action delay)))]
+             (let [shape       (u/locate-shape file-id page-id id)
+                   event-type  (parser/parse-keyword trigger)
+                   interaction (when (ctsi/valid-event-type-for-shape? shape event-type)
+                                 (-> ctsi/default-interaction
+                                     (ctsi/set-event-type event-type shape)
+                                     (d/patch-object (parser/parse-action action))
+                                     (cond-> (some? delay) (assoc :delay delay))))]
                (cond
-                 (not (sm/validate ctsi/schema:interaction interaction))
+                 (not (valid-interaction-action? file-id page-id shape action interaction))
                  (u/not-valid plugin-id :addInteraction interaction)
 
                  (not (r/check-permission plugin-id "content:write"))
@@ -1746,14 +1872,27 @@
                      [:fn token-proxy?]
                      [:maybe [::sm/set [:and ::sm/keyword [:fn token-attr?]]]]]
             :fn (fn [token attrs]
-                  (let [token (u/locate-token file-id (obj/get token "$set-id") (obj/get token "$id"))
-                        kw-attrs (into #{} (map token-attr-plugin->token-attr attrs))]
+                  (let [set-id   (obj/get token "$set-id")
+                        token-id (obj/get token "$id")
+                        token    (u/locate-token file-id set-id token-id)
+                        kw-attrs (expand-token-attrs attrs)]
                     (cond
+                      (not (r/check-permission plugin-id "content:write"))
+                      (u/not-valid plugin-id :applyToken "Plugin doesn't have 'content:write' permission")
+
+                      (nil? token)
+                      (u/not-valid plugin-id :applyToken token-id)
+
+                      (not (valid-token-resolution? file-id set-id token-id))
+                      (u/not-valid plugin-id :applyToken (:value token))
+
                       (some #(not (token-attr? %)) kw-attrs)
                       (u/not-valid plugin-id :applyToken attrs)
 
-                      (not (r/check-permission plugin-id "content:write"))
-                      (u/not-valid plugin-id :applyToken "Plugin doesn't have 'content:write' permission")
+                      ;; The uniform `strokeWidth` alias is exempt: it expands
+                      ;; to a uniform width on every side.
+                      (per-side-stroke-attrs-restricted? file-id page-id [id] attrs)
+                      (u/not-valid plugin-id :applyToken per-side-stroke-widths-message)
 
                       :else
                       (st/emit!
@@ -1765,9 +1904,10 @@
 
            :isVariantHead
            (fn []
-             (let [shape     (u/locate-shape file-id page-id id)
-                   component (u/locate-library-component file-id (:component-id shape))]
-               (and (ctk/instance-head? shape) (ctk/is-variant? component))))
+             (let [shape (u/locate-shape file-id page-id id)]
+               (and (ctk/instance-head? shape)
+                    (ctk/is-variant? (u/locate-library-component (:component-file shape)
+                                                                 (:component-id shape))))))
 
            :isVariantContainer
            (fn []
@@ -1777,19 +1917,36 @@
            :switchVariant
            (fn [pos value]
              (cond
+               (not (u/page-active? page-id))
+               (u/not-valid plugin-id :switchVariant "Cannot modify a page that is not currently active")
+
+               (not (r/check-permission plugin-id "content:write"))
+               (u/not-valid plugin-id :switchVariant "Plugin doesn't have 'content:write' permission")
+
                (not (nat-int? pos))
                (u/not-valid plugin-id :pos pos)
 
                (not (string? value))
                (u/not-valid plugin-id :value value)
 
-               (not (r/check-permission plugin-id "content:write"))
-               (u/not-valid plugin-id :switchVariant "Plugin doesn't have 'content:write' permission")
-
                :else
                (let [shape     (u/locate-shape file-id page-id id)
-                     component (u/locate-library-component file-id (:component-id shape))]
-                 (when  (and component (ctk/is-variant? component))
+                     libraries (dsh/lookup-libraries @st/state)
+                     valid?    (clv/valid-switch? libraries shape pos value)
+                     target    (when valid? (clv/find-switch-target libraries shape pos value))]
+                 (cond
+                   (not valid?)
+                   (u/not-valid plugin-id :switchVariant "Shape, property, or value is not valid")
+
+                   ;; checked here, so the error reaches the caller
+                   (and (some? target)
+                        (clv/swap-nesting-loop? (u/locate-objects file-id page-id)
+                                                shape
+                                                (dm/get-in libraries [(:component-file shape) :data])
+                                                (:id target)))
+                   (u/not-valid plugin-id :switchVariant "The switch would create a component nesting loop")
+
+                   :else
                    (st/emit! (-> (dwv/variants-switch {:shapes [shape] :pos pos :val value})
                                  (se/add-event plugin-id)))))))
 
@@ -1813,13 +1970,7 @@
                                  (distinct))
                            ids)
 
-                     valid?
-                     (every?
-                      (fn [id]
-                        (let [shape     (u/locate-shape file-id page-id id)
-                              component (u/locate-library-component file-id (:component-id shape))]
-                          (not (ctk/is-variant? component))))
-                      ids)]
+                     valid? (dwv/valid-components-for-variants? @st/state page-id ids)]
 
                  (if valid?
                    (let [variant-id (uuid/next)]
@@ -1827,7 +1978,7 @@
                                     ids
                                     {:trigger "plugin:combine-as-variants" :variant-id variant-id})
                                    (se/add-event plugin-id)))
-                     (shape-proxy plugin-id variant-id))
+                     (shape-proxy plugin-id file-id page-id variant-id))
 
                    (u/not-valid plugin-id :ids "One of the components is not on the same page or is already a variant"))))))
 
@@ -1973,7 +2124,7 @@
                        (u/not-valid plugin-id :horizontalSizing "Cannot modify a page that is not currently active")
 
                        :else
-                       (st/emit! (dwsl/update-layout #{id} {:layout-item-h-sizing value})))))}
+                       (st/emit! (dwsl/update-layout-child #{id} {:layout-item-h-sizing value})))))}
 
                 {:name "verticalSizing"
                  :get #(-> % u/proxy->shape :layout-item-v-sizing (d/nilv :fix) d/name)
@@ -1992,7 +2143,7 @@
                        (u/not-valid plugin-id :verticalSizing "Cannot modify a page that is not currently active")
 
                        :else
-                       (st/emit! (dwsl/update-layout #{id} {:layout-item-v-sizing value})))))}
+                       (st/emit! (dwsl/update-layout-child #{id} {:layout-item-v-sizing value})))))}
 
                 {:name "variants"
                  :enumerable false

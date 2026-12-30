@@ -11,11 +11,12 @@
    [app.common.files.validate :as cfv]
    [app.common.time :as ct]
    [app.common.uuid :as uuid]
-   [app.config :as cf]
    [app.main.data.exports.files :as exports.files]
+   [app.main.data.helpers :as dsh]
    [app.main.data.plugins :as dp]
    [app.main.data.workspace :as dw]
    [app.main.data.workspace.versions :as dwv]
+   [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.store :as st]
    [app.main.worker :as mw]
@@ -28,7 +29,8 @@
    [app.plugins.utils :as u]
    [app.util.http :as http]
    [app.util.object :as obj]
-   [beicon.v2.core :as rx]))
+   [beicon.v2.core :as rx]
+   [clojure.set :as set]))
 
 (defn file-version-proxy?
   [proxy]
@@ -46,7 +48,7 @@
        :set
        (fn [value]
          (cond
-           (not (r/check-permission plugin-id "content:write"))
+           (not (r/check-file-permission plugin-id "content:write" file-id))
            (u/not-valid plugin-id :label "Plugin doesn't have 'content:write' permission")
 
            (or (not (string? value)) (empty? value))
@@ -54,7 +56,7 @@
 
            :else
            (do (swap! data assoc :label value :created-by "user")
-               (->> (rp/cmd! :update-file-snapshot {:id (:id @data) :label value})
+               (->> (rp/cmd! :update-file-snapshot {:id (:id @data) :file-id file-id :label value})
                     (rx/take 1)
                     (rx/subs! #(st/emit! (se/event plugin-id "rename-version" :file-id file-id)))))))}
 
@@ -76,7 +78,7 @@
         (js/Promise.
          (fn [resolve reject]
            (cond
-             (not (r/check-permission plugin-id "content:write"))
+             (not (r/check-version-restore-permission plugin-id))
              (u/reject-not-valid reject :restore "Plugin doesn't have 'content:write' permission")
 
              :else
@@ -90,12 +92,12 @@
         (js/Promise.
          (fn [resolve reject]
            (cond
-             (not (r/check-permission plugin-id "content:write"))
+             (not (r/check-file-permission plugin-id "content:write" file-id))
              (u/reject-not-valid reject :remove "Plugin doesn't have 'content:write' permission")
 
              :else
              (let [version-id (:id @data)]
-               (->> (rp/cmd! :delete-file-snapshot {:id version-id})
+               (->> (rp/cmd! :delete-file-snapshot {:id version-id :file-id file-id})
                     (rx/map (constantly nil))
                     (rx/subs! resolve reject)))))))
 
@@ -104,23 +106,43 @@
         (js/Promise.
          (fn [resolve reject]
            (cond
-             (not (r/check-permission plugin-id "content:write"))
+             (not (r/check-file-permission plugin-id "content:write" file-id))
              (u/reject-not-valid reject :pin "Plugin doesn't have 'content:write' permission")
 
              (not= "system" (:created-by @data))
              (u/reject-not-valid reject :pin "Only auto-saved versions can be pinned")
 
              :else
-             (let [params  {:id (:id @data)
-                            :label (ct/format-inst (:created-at @data) :localized-date)}]
+             (let [params  {:id      (:id @data)
+                            :file-id file-id
+                            :label   (ct/format-inst (:created-at @data) :localized-date)}]
                (->> (rx/zip (rp/cmd! :get-team-users {:file-id file-id})
                             (rp/cmd! :update-file-snapshot params))
                     (rx/subs!
-                     (fn [[users data]]
+                     (fn [[users _]]
                        (let [users (d/index-by :id users)]
                          (st/emit! (se/event plugin-id "pin-version" :file-id file-id))
-                         (resolve (file-version-proxy plugin-id file-id users @data))))
+                         ;; the command answers `true`: the pinned row is the
+                         ;; current one with the new label, as a user version
+                         (resolve (file-version-proxy plugin-id file-id users
+                                                      (assoc @data
+                                                             :label (:label params)
+                                                             :created-by "user"
+                                                             :deleted-at nil)))))
                      reject))))))))))
+
+(defn get-file-features
+  "Sorted features of the open file `file-id`: its stored features plus
+  the features active in the session. `render-wasm/v1` comes from the
+  session alone, so it is present only when the WebGL renderer draws the
+  file. Returns nil when `file-id` is not the open file."
+  [state file-id]
+  (when (= file-id (:current-file-id state))
+    (let [file (dsh/lookup-file state file-id)]
+      (-> (set (:features file))
+          (disj "render-wasm/v1")
+          (set/union (:features state))
+          (sort)))))
 
 (defn file-proxy? [p]
   (obj/type-of? p "FileProxy"))
@@ -141,6 +163,9 @@
     :revn
     {:get #(-> (u/locate-file id) :revn)}
 
+    :features
+    {:get #(some->> (get-file-features @st/state id) (apply array))}
+
     :pages
     {:this true
      :get #(.getPages ^js %)}
@@ -156,7 +181,7 @@
     :validate
     (fn []
       (let [file      (u/locate-file id)
-            libraries (get @st/state :files)]
+            libraries (refs/select-libraries (:files @st/state) id)]
         (try
           (->> (cfv/validate-file file libraries)
                (map (fn [{:keys [code hint shape-id page-id]}]
@@ -185,13 +210,13 @@
     :setPluginData
     (fn [key value]
       (cond
-        (or (not (string? key)) (empty? key))
+        (not (u/valid-plugin-data-name? key value))
         (u/not-valid plugin-id :setPluginData-key key)
 
-        (not (string? value))
+        (not (or (string? value) (identical? value nil)))
         (u/not-valid plugin-id :setPluginData-value value)
 
-        (not (r/check-permission plugin-id "content:write"))
+        (not (r/check-file-permission plugin-id "content:write" id))
         (u/not-valid plugin-id :setPluginData "Plugin doesn't have 'content:write' permission")
 
         :else
@@ -218,16 +243,16 @@
     :setSharedPluginData
     (fn [namespace key value]
       (cond
-        (or (not (string? namespace)) (empty? namespace))
+        (not (u/valid-plugin-data-name? namespace value))
         (u/not-valid plugin-id :setSharedPluginData-namespace namespace)
 
-        (or (not (string? key)) (empty? key))
+        (not (u/valid-plugin-data-name? key value))
         (u/not-valid plugin-id :setSharedPluginData-key key)
 
-        (not (string? value))
+        (not (or (string? value) (identical? value nil)))
         (u/not-valid plugin-id :setSharedPluginData-value value)
 
-        (not (r/check-permission plugin-id "content:write"))
+        (not (r/check-file-permission plugin-id "content:write" id))
         (u/not-valid plugin-id :setSharedPluginData "Plugin doesn't have 'content:write' permission")
 
         :else
@@ -256,37 +281,50 @@
           (page/page-proxy plugin-id id page-id))))
 
     :export
-    (fn [format type]
+    (fn [& args]
       (js/Promise.
        (fn [resolve reject]
-         (let [type (or (parser/parse-keyword type) :all)
+         (let [first-arg   (first args)
+               options?    (and (some? first-arg) (not (string? first-arg)))
+               options     (when options? first-arg)
+               raw-format  (if options?
+                             (obj/get options "format" "penpot")
+                             first-arg)
+               raw-type    (if options?
+                             (or (obj/get options "exportType")
+                                 (obj/get options "libraryExportType"))
+                             (second args))
+               raw-variant (when options? (obj/get options "variant"))
+               type        (or (parser/parse-keyword raw-type) :all)
                ;; Backward compatibility: convert old values to new
-               type (case type
-                      :all :include-libraries
-                      :merge :merge-libraries
-                      :detach :detach-libraries
-                      type)]
+               type        (case type
+                             :all :include-libraries
+                             :merge :merge-libraries
+                             :detach :detach-libraries
+                             type)
+               variant     (when (some? raw-variant)
+                             (parser/parse-keyword raw-variant))]
            (cond
-             (and (some? format) (not (contains? #{"penpot" "zip"} format)))
-             (u/reject-not-valid reject :format (dm/str "Invalid format: " format))
+             (and (some? raw-format)
+                  (not (contains? #{"penpot" "zip"} raw-format)))
+             (u/reject-not-valid reject :format (dm/str "Invalid format: " raw-format))
 
              (not (contains? (set exports.files/valid-types) type))
              (u/reject-not-valid reject :format (dm/str "Invalid type: " type))
 
+             (and (some? variant)
+                  (not (contains? exports.files/valid-variants variant)))
+             (u/reject-not-valid reject :variant (dm/str "Invalid variant: " variant))
+
              :else
              (let [file       (u/locate-file id)
                    features   (:features @st/state)
-                   team-id    (:current-team-id @st/state)
-                   format     (case format
-                                "zip"    :legacy-zip
-
-                                (if (contains? cf/flags :export-file-v3)
-                                  :binfile-v3
-                                  :binfile-v1))]
+                   team-id    (:current-team-id @st/state)]
                (->> (mw/ask-many!
                      {:cmd :export-files
-                      :format format
+                      :format :binfile-v3
                       :type type
+                      :variant variant
                       :team-id team-id
                       :features features
                       :files [file]})
@@ -307,8 +345,14 @@
                                       :response-type :buffer}))))
                     (rx/take 1)
                     (rx/map #(js/Uint8Array. (:body %)))
-                    (rx/tap #(st/emit! (se/event plugin-id "export-binary-files" :format format :type type)))
-                    (rx/subs! resolve reject))))))))
+                    (rx/tap #(st/emit! (cond-> (se/event plugin-id "export-binary-files"
+                                                         :format :binfile-v3 :type type)
+                                         (some? variant) (assoc :variant variant))))
+                    ;; A worker error reply completes with no value; a
+                    ;; settled promise ignores the late reject.
+                    (rx/subs! resolve reject
+                              #(reject (ex-info "cannot export file"
+                                                {:type :export-file}))))))))))
     :findVersions
     (fn [criteria]
       (let [user (obj/get criteria "createdBy" nil)]
@@ -350,12 +394,12 @@
             (js/Promise.
              (fn [resolve reject]
                (cond
-                 (not (r/check-permission plugin-id "content:write"))
+                 (not (r/check-file-permission plugin-id "content:write" id))
                  (u/reject-not-valid reject :saveVersion "Plugin doesn't have 'content:write' permission")
 
                  :else
                  (st/emit!
-                  (dwv/create-version-from-plugins id label resolve reject)
+                  (dwv/create-version-from-plugins id label #(r/check-writable id) resolve reject)
                   (se/event plugin-id "create-version" :file-id id)))))]
         (-> (js/Promise.all #js [users-promise create-version-promise])
             (.then

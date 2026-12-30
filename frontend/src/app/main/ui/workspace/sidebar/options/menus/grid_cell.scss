@@ -4,14 +4,15 @@
 //
 // Copyright (c) KALEIDOS SUBSIDIARY SL
 
-@use "refactor/common-refactor.scss" as deprecated;
+@use "ds/_borders.scss" as *;
 @use "../../../sidebar/common/sidebar.scss" as sidebar;
 
 .grid-cell-menu-container {
-  @include deprecated.flex-column;
-
-  margin-top: deprecated.$s-8;
-  gap: deprecated.$s-16;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-l);
+  grid-column: span 8;
+  margin-block-start: var(--sp-s);
 }
 
 .grid-cell-menu {
@@ -20,55 +21,47 @@
 
 .grid-cell-menu-title {
   grid-column: span 8;
-  font-size: deprecated.$fs-11;
-}
-
-.grid-cell-menu-container {
-  grid-column: span 8;
 }
 
 .row {
-  @include deprecated.flex-row;
-}
-
-.cell-mode :global(label) {
-  padding: 0 deprecated.$s-12;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-xs);
 }
 
 .edit-grid-btn {
-  @extend %button-secondary;
-  @include deprecated.uppercase-title-typography;
-
-  width: 100%;
-  padding: deprecated.$s-8;
+  justify-content: center;
+  inline-size: 100%;
 }
 
 .area-input {
-  @extend %input-element;
-  @include deprecated.body-small-typography;
-
-  width: 100%;
-  padding: deprecated.$s-8;
+  inline-size: 100%;
 }
 
 .grid-coord-group {
-  @include deprecated.flex-row;
-
-  border-radius: deprecated.$br-8;
-  padding-left: deprecated.$s-4;
-  background-color: var(--input-background-color);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-xs);
+  border-radius: $br-8;
+  padding-inline-start: var(--sp-xs);
+  background-color: var(--color-background-tertiary);
 }
 
-.icon svg {
-  @extend %button-icon;
-
-  stroke: var(--icon-foreground);
+.coord-icon {
+  flex-shrink: 0;
+  color: var(--color-foreground-secondary);
 }
 
+// Joined segments: square corners inside the group, a separator before each
+// field.
 .coord-input {
-  @extend %input-element;
-  @include deprecated.body-small-typography;
+  --input-border-radius: 0 #{$br-8} #{$br-8} 0;
 
-  border-radius: 0 deprecated.$br-8 deprecated.$br-8 0;
-  border-left: deprecated.$s-1 solid var(--panel-background-color);
+  flex: 1;
+  min-inline-size: 0;
+  border-inline-start: $b-1 solid var(--color-background-primary);
+}
+
+.coord-input-start {
+  --input-border-radius: 0;
 }

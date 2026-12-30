@@ -21,8 +21,9 @@
 (defn font-variant-proxy? [p]
   (obj/type-of? p "FontVariantProxy"))
 
-(defn font-variant-proxy [name id weight style]
+(defn font-variant-proxy [font-id name id weight style]
   (obj/reify {:name "FontVariantProxy"}
+    :$font-id {:enumerable false :get (constantly font-id)}
     :name {:get (fn [] name)}
     :fontVariantId {:get (fn [] id)}
     :fontWeight {:get (fn [] weight)}
@@ -47,8 +48,8 @@
         {:get
          (fn []
            (format/format-array
-            (fn [{:keys [id name style weight]}]
-              (font-variant-proxy name id weight style))
+            (fn [{variant-id :id :keys [name style weight]}]
+              (font-variant-proxy id name variant-id weight style))
             variants))}
 
         :applyToText
@@ -62,6 +63,11 @@
 
             (not (u/page-active? (obj/get text "$page")))
             (u/not-valid plugin-id :applyToText "Cannot modify a page that is not currently active")
+
+            (and (some? variant)
+                 (or (not (font-variant-proxy? variant))
+                     (not= id (obj/get variant "$font-id"))))
+            (u/not-valid plugin-id :applyToText variant)
 
             :else
             (let [text-id (obj/get text "$id")
@@ -84,6 +90,11 @@
             (not (u/page-active? (obj/get range "$page")))
             (u/not-valid plugin-id :applyToRange "Cannot modify a page that is not currently active")
 
+            (and (some? variant)
+                 (or (not (font-variant-proxy? variant))
+                     (not= id (obj/get variant "$font-id"))))
+            (u/not-valid plugin-id :applyToRange variant)
+
             :else
             (let [range-id (obj/get range "$id")
                   start (obj/get range "$start")
@@ -94,6 +105,18 @@
                           :font-variant-id (d/nilv (obj/get variant "fontVariantId") (:id default-variant))
                           :font-weight (d/nilv (obj/get variant "fontWeight") (:weight default-variant))}]
               (st/emit! (dwt/update-text-range range-id start end values)))))))))
+
+;; The catalog has longer names that contain shorter ones ("Inter Tight" and
+;; "Inter", "Roboto Mono" and "Roboto"), and its order is not defined, so the
+;; first partial match is not the font that was asked for.
+(defn- find-font
+  "The font whose `attr` equals `value`, ignoring case; without one, the first
+  font whose `attr` contains it."
+  [attr value]
+  (let [value (str/lower value)
+        fonts (vals @fonts/fontsdb)]
+    (or (d/seek #(= (str/lower (get % attr)) value) fonts)
+        (d/seek #(str/includes? (str/lower (get % attr)) value) fonts))))
 
 (defn fonts-subcontext
   [plugin-id]
@@ -114,9 +137,7 @@
         (u/not-valid plugin-id :findbyId id)
 
         :else
-        (->> (vals @fonts/fontsdb)
-             (d/seek #(str/includes? (str/lower (:id %)) (str/lower id)))
-             (font-proxy plugin-id))))
+        (font-proxy plugin-id (find-font :id id))))
 
     :findByName
     (fn [name]
@@ -125,9 +146,7 @@
         (u/not-valid plugin-id :findByName name)
 
         :else
-        (->> (vals @fonts/fontsdb)
-             (d/seek #(str/includes? (str/lower (:name %)) (str/lower name)))
-             (font-proxy plugin-id))))
+        (font-proxy plugin-id (find-font :name name))))
 
     :findAllById
     (fn [id]

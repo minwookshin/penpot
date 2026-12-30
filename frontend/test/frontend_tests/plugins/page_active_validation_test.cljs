@@ -19,13 +19,34 @@
     come from the page guard."
   (:require
    [app.common.test-helpers.files :as cthf]
+   [app.main.data.workspace :as dw]
+   [app.main.data.workspace.reflow :as wrf]
    [app.main.store :as st]
    [app.plugins.api :as api]
    [app.util.object :as obj]
+   [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
    [frontend-tests.helpers.state :as ths]
    [frontend-tests.helpers.wasm :as thw]
    [potok.v2.core :as ptk]))
+
+(def ^:private previous-store (atom nil))
+
+(t/use-fixtures :each
+  {:before (fn []
+             (reset! previous-store [st/state st/stream]))
+   :after (fn []
+            (let [[state stream] @previous-store
+                  store st/state]
+              (try
+                (when-not (identical? store state)
+                  (try
+                    (ptk/emit! store (ptk/data-event ::dw/finalize-workspace))
+                    (finally
+                      (rx/dispose! store))))
+                (finally
+                  (set! st/state state)
+                  (set! st/stream stream)))))})
 
 (def ^:private plugin-id "00000000-0000-0000-0000-000000000000")
 
@@ -116,6 +137,12 @@
    ["ShapeProxy.rotation"                #(set! (.-rotation rect) 45)]
    ["ShapeProxy.fills"                   #(set! (.-fills rect) #js [#js {:fillColor "#fabada" :fillOpacity 1}])]
    ["ShapeProxy.strokes"                 #(set! (.-strokes rect) #js [#js {:strokeColor "#fabada" :strokeOpacity 1 :strokeWidth 2}])]
+   ["ShapeProxy.strokeWidthTop"          #(do (set! (.-strokes rect) #js [#js {:strokeColor "#fabada" :strokeWidth 2}])
+                                              (let [^js stroke (aget (.-strokes rect) 0)]
+                                                (set! (.-strokeWidthTop stroke) 5)))]
+   ["ShapeProxy.strokeWidthRight"        #(do (set! (.-strokes rect) #js [#js {:strokeColor "#fabada" :strokeWidth 2}])
+                                              (let [^js stroke (aget (.-strokes rect) 0)]
+                                                (set! (.-strokeWidthRight stroke) 5)))]
    ;; relative geometry (shape inside a board)
    ["ShapeProxy.boardX"                  #(set! (.-boardX child) 10)]
    ["ShapeProxy.boardY"                  #(set! (.-boardY child) 10)]
@@ -243,6 +270,15 @@
    ;; ---- PageProxy ----
    ["page.addRulerGuide"            #(.addRulerGuide page2 "vertical" 20 board)]
    ["page.removeRulerGuide"         #(.removeRulerGuide page2 guide)]])
+
+(t/deftest finalizing-the-test-workspace-releases-its-pending-text-resize
+  (thw/with-wasm-mocks*
+    (fn []
+      (let [{:keys [store text]} (setup)
+            id (obj/get text "$id")]
+        (t/is (contains? (wrf/pending-ids) id))
+        (ptk/emit! store (ptk/data-event ::dw/finalize-workspace))
+        (t/is (not (contains? (wrf/pending-ids) id)))))))
 
 (t/deftest test-all-setters-rejected-on-non-active-page
   (thw/with-wasm-mocks*

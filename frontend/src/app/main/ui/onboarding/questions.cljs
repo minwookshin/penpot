@@ -15,6 +15,7 @@
    [app.main.data.profile :as du]
    [app.main.store :as st]
    [app.main.ui.components.forms :as fm]
+   [app.main.ui.ds.buttons.button :refer [button*]]
    [app.main.ui.icons :as deprecated-icon]
    [app.util.i18n :as i18n :refer [tr]]
    [cuerdas.core :as str]
@@ -43,8 +44,9 @@
      [:div {:class (stl/css :action-buttons)}
 
       (when (some? on-prev)
-        [:button {:class (stl/css :prev-button)
-                  :on-click on-prev}
+        [:> button* {:variant "secondary"
+                     :type "button"
+                     :on-click on-prev}
          (tr "labels.previous")])
 
       [:> fm/submit-button*
@@ -78,8 +80,7 @@
 
         role-options
         (mf/with-memo []
-          (-> (shuffle [{:label (tr "labels.select-option") :value "" :key "role" :disabled true}
-                        {:label (tr "labels.product-design") :value "ux" :key "ux"}
+          (-> (shuffle [{:label (tr "labels.product-design") :value "ux" :key "ux"}
                         {:label (tr "labels.developer") :value "developer"  :key "developer"}
                         {:label (tr "labels.student-teacher") :value "student-teacher" :key "student"}
                         {:label (tr "labels.graphic-design") :value "designer" :key "design"}
@@ -121,7 +122,7 @@
        (tr "onboarding.questions.step3.question1")]
 
       [:& fm/select {:options role-options
-                     :select-class (stl/css :select)
+                     :placeholder (tr "labels.select-option")
                      :default ""
                      :name :role}]
 
@@ -212,10 +213,7 @@
   [{:keys [on-next on-prev form show-step-3]}]
   (let [team-size-options
         (mf/with-memo []
-          [{:label (tr "labels.select-option")
-            :value "" :key "team-size"
-            :disabled true}
-           {:label (tr "onboarding.questions.team-size.just-me")
+          [{:label (tr "onboarding.questions.team-size.just-me")
             :value "1" :key "1"}
            {:label (tr "onboarding.questions.team-size.2-100")
             :value "2-100" :key "2-100"}
@@ -243,8 +241,8 @@
 
      [:div {:class (stl/css :modal-question)}
       [:& fm/select {:options team-size-options
+                     :placeholder (tr "labels.select-option")
                      :default ""
-                     :select-class (stl/css :select)
                      :name :team-size}]]]))
 
 (def ^:private schema:questions-form-4

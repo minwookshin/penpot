@@ -58,11 +58,10 @@
                         :else
                         features)]
 
-    ;; The WASM renderer requires the v2 text editor (hard dependency).
-    ;; Ensure it's always enabled whenever render-wasm/v1 is active.
+    ;; The WASM renderer uses the WASM text editor; classic uses v1.
     (if (contains? features "render-wasm/v1")
-      (conj features "text-editor/v2")
-      (disj features "text-editor/v2" "text-editor-wasm/v1"))))
+      (conj features "text-editor-wasm/v1")
+      (disj features "text-editor-wasm/v1"))))
 
 (defn get-enabled-features
   "An explicit lookup of enabled features for the current team"
@@ -83,6 +82,13 @@
   (assert (contains? cfeat/supported-features feature)
           "feature not supported")
   (contains? (:features state) feature))
+
+(defn get-active-renderer
+  "Name of the renderer active in `state`, for telemetry: `wasm` (WebGL) or
+  `svg`, or nil before the features are initialized."
+  [state]
+  (when (contains? state :features)
+    (if (active-feature? state "render-wasm/v1") "wasm" "svg")))
 
 (defn active-features?
   "Given a state and a set of features, check if the features are all enabled."

@@ -41,6 +41,7 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (def xf:map-id (map :id))
+(def xf:add-index (map-indexed (fn [index item] (assoc item ::index index))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Data Structures
@@ -932,8 +933,8 @@
   and current value. For attributes which value is a map this will be recursive.
 
   For example:
-  (map-diff {:a 1 :b 2 :c { :foo 1 :var 2}
-            {:a 2      :c { :foo 10 } :d 10)
+  (map-diff {:a 1 :b 2 :c { :foo 1 :var 2 }}
+            {:a 2      :c { :foo 10 } :d 10 })
 
      => { :a [1 2]
           :b [2 nil]
@@ -941,7 +942,21 @@
                :var [2 nil]}
           :d [nil 10] }
 
-  If both maps are identical the result will be an empty map."
+  If both maps are identical the result will be an empty map.
+
+  Attributes whose value is not a map (vectors, sets, scalars) are
+  compared as a whole: the diff holds the entire previous and new
+  value, never an element-by-element diff.
+
+  A missing key and a key holding nil are indistinguishable here
+  (both read as nil), so changing a value to nil produces the same
+  entry as removing the key, and a nested change touching only nil
+  values can produce an empty nested diff.
+
+  For a richer diff, whose operations reach a single element inside a
+  vector and tell a missing key from a key holding nil apart, see
+  `app.common.data.object-diff/diff` and
+  `app.common.data.object-diff/apply-diff`."
   [m1 m2]
 
   (let [m1ks (set (keys m1))
@@ -1201,12 +1216,20 @@
     (str/replace (str s) #"([*_~`\[\]()>#+=\-|{}.!@\\])" (fn [[_ c]] (str "\\" c)))
     ""))
 
+;; \p{L} (Unicode letter) works in Java regex natively, but in JavaScript it
+;; requires the "u" flag which ClojureScript regex literals don't support.
+;; Do not use the "g" flag: a shared global RegExp mutates lastIndex and
+;; corrupts later get-initials calls (org avatar lists in the team switcher).
+(def ^:private letter-re
+  #?(:clj  #"\p{L}"
+     :cljs (js/RegExp. "\\p{L}" "u")))
+
 (defn get-initials
   "Returns up to two uppercase initials extracted from a string.
-  Non-letter prefixes in each token are ignored."
+  Non-letter prefixes in each token are ignored (Unicode letters)."
   [name]
   (->> (str/split (str/trim (or name "")) #"\s+")
-       (keep #(first (re-seq #"[a-zA-Z]" %)))
+       (keep #(re-find letter-re %))
        (take 2)
        (map str/upper)
        (apply str)))
